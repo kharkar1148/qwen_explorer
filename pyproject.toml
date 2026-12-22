@@ -1,0 +1,27 @@
+[project]
+name = "qwen-model-explorer"
+version = "0.1.0"
+description = "Explore Qwen2.5 0.5B locally with a pure-NumPy inference server and Logit Lens UI"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.13,<3.14"
+keywords = ["qwen", "numpy", "logit-lens", "llm", "inference", "interpretability"]
+dependencies = [
+  "numpy>=2.2,<3.0",
+  "safetensors>=0.6,<0.7",
+  "tokenizers>=0.21,<0.22",
+  "ml-dtypes>=0.5,<0.6",
+  "huggingface-hub>=0.36,<0.37",
+]
+
+[project.scripts]
+qwen-explorer = "qwen_explorer.server:main"
+qwen-logit-lens = "qwen_explorer.logit_lens:main"
+qwen-download-model = "qwen_explorer.download:main"
+
+[tool.poetry]
+packages = [{ include = "qwen_explorer" }]
+
+[build-system]
+requires = ["poetry-core>=2.0.0"]
+build-backend = "poetry.core.masonry.api"

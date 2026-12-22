@@ -92,6 +92,12 @@ LOGIT_LENS_HTML = r"""<!doctype html>
     .primary-button:not(:disabled):hover { background: var(--accent-strong); transform: translateY(-1px);
       box-shadow: 0 8px 20px rgba(78, 199, 170, 0.22); }
     .primary-button:disabled { opacity: 0.55; cursor: wait; }
+    .prefix-wrap { margin-top: 16px; }
+    .text-input { display: block; width: 100%; height: 46px; padding: 0 14px; color: var(--text);
+      background: #09131f; border: 1px solid var(--border-strong); border-radius: 10px; font: inherit;
+      transition: border-color 0.15s, box-shadow 0.15s; }
+    .text-input:hover { border-color: #4c6985; }
+    .field-hint { margin: 8px 0 0; color: var(--muted); font-size: 0.82rem; line-height: 1.5; }
     .form-hint { max-width: 72ch; margin: 16px 0 0; color: var(--muted); font-size: 0.88rem; line-height: 1.6; }
     .hint { margin: 0; color: var(--muted); font-size: 0.9rem; line-height: 1.6; }
     #logit-results > .hint { margin: 0 2px 16px; }
@@ -176,7 +182,7 @@ LOGIT_LENS_HTML = r"""<!doctype html>
     }
   </style>
 </head>
-<body>
+<body data-mode="__MODEL_MODE__">
   <main>
     <header class="hero">
       <div>
@@ -196,6 +202,11 @@ LOGIT_LENS_HTML = r"""<!doctype html>
         <form id="lens-form">
           <label for="lens-prompt">Prompt to trace</label>
           <textarea id="lens-prompt" required>The sun rises in the</textarea>
+          <div class="prefix-wrap instruct-only" hidden>
+            <label for="lens-prefix">Assistant prefix (optional)</label>
+            <input id="lens-prefix" class="text-input" type="text" autocomplete="off" spellcheck="false" placeholder="For example: The">
+            <p class="field-hint">Placed inside the assistant turn. The next-token prediction continues after this prefix.</p>
+          </div>
           <div class="controls">
             <div>
               <label for="top-k">Guesses per layer</label>
@@ -251,17 +262,22 @@ LOGIT_LENS_HTML = r"""<!doctype html>
         <form id="generate-form">
           <label for="generate-prompt">Prompt to continue</label>
           <textarea id="generate-prompt" required>The sun rises in the</textarea>
+          <div class="prefix-wrap instruct-only" hidden>
+            <label for="generate-prefix">Assistant prefix (optional)</label>
+            <input id="generate-prefix" class="text-input" type="text" autocomplete="off" spellcheck="false" placeholder="For example: The">
+            <p class="field-hint">Placed inside the assistant turn before generation. Generated text continues after this prefix.</p>
+          </div>
           <div class="controls">
             <div>
-              <label for="next-k">Tokens to generate (1–10)</label>
+              <label for="next-k">Max new tokens (5–20)</label>
               <select id="next-k">
-                <option>1</option><option>2</option><option>3</option><option>4</option><option selected>5</option>
-                <option>6</option><option>7</option><option>8</option><option>9</option><option>10</option>
+                <option>5</option><option>10</option>
+                <option>15</option><option selected>20</option>
               </select>
             </div>
             <button id="run-generate" class="primary-button" type="submit">Generate tokens</button>
           </div>
-          <p class="form-hint">Regular generation runs without layer traces. Greedy decoding picks the most likely next token at each step.</p>
+          <p class="form-hint">Generates up to the chosen number of new tokens after the prompt, stopping early at the end token. Prompt tokens are not counted. Greedy decoding picks the most likely next token at each step.</p>
         </form>
         <div id="generate-status" role="status" aria-live="polite"></div>
       </section>
@@ -294,6 +310,12 @@ LOGIT_LENS_HTML = r"""<!doctype html>
     const generationText = document.querySelector('#generated-text');
     const generationSummary = document.querySelector('#generation-summary');
     const generatedTokenList = document.querySelector('#generated-token-list');
+    const isInstruct = document.body.dataset.mode === 'instruct';
+    const lensPrefix = document.querySelector('#lens-prefix');
+    const generatePrefix = document.querySelector('#generate-prefix');
+    document.querySelectorAll('.instruct-only').forEach(node => {
+      node.hidden = !isInstruct;
+    });
     const lensTab = document.querySelector('#tab-lens');
     const generateTab = document.querySelector('#tab-generate');
     const finalPrediction = document.querySelector('#final-prediction');
@@ -327,11 +349,15 @@ LOGIT_LENS_HTML = r"""<!doctype html>
     function render(data) {
       currentLayers = data.layers;
       summary.replaceChildren();
-      [
-        `${data.prompt_tokens} prompt tokens`,
+      const pills = [`${data.prompt_tokens} prompt tokens`];
+      if (data.assistant_prefix) {
+        pills.push(`Assistant prefix: ${JSON.stringify(data.assistant_prefix)}`);
+      }
+      pills.push(
         `${data.layers.length} stages (embeddings + layers)`,
         `${(data.elapsed_ms / 1000).toFixed(2)} seconds`,
-      ].forEach(value => summary.append(element('span', 'pill', value)));
+      );
+      pills.forEach(value => summary.append(element('span', 'pill', value)));
 
       const lastLayer = currentLayers[currentLayers.length - 1];
       const selectedToken = lastLayer && lastLayer.top_tokens[0];
@@ -477,6 +503,7 @@ LOGIT_LENS_HTML = r"""<!doctype html>
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             prompt: document.querySelector('#lens-prompt').value,
+            assistant_prefix: isInstruct ? lensPrefix.value : '',
             top_k: Number(document.querySelector('#top-k').value),
           }),
         });
@@ -503,6 +530,7 @@ LOGIT_LENS_HTML = r"""<!doctype html>
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             prompt: document.querySelector('#generate-prompt').value,
+            assistant_prefix: isInstruct ? generatePrefix.value : '',
             max_new_tokens: Number(document.querySelector('#next-k').value),
             temperature: 0,
           }),
@@ -511,7 +539,11 @@ LOGIT_LENS_HTML = r"""<!doctype html>
         if (!response.ok) throw new Error(data.error || 'Token generation failed.');
 
         generationText.textContent = data.text || '(No visible text was generated.)';
+        const prefixNote = data.assistant_prefix
+          ? `Assistant prefix: ${JSON.stringify(data.assistant_prefix)} · `
+          : '';
         generationSummary.textContent =
+          prefixNote +
           `${data.generated_tokens} tokens · ${data.metrics.tokens_per_second.toFixed(2)} tokens/second · ` +
           `${data.metrics.total_ms.toFixed(0)} ms total`;
         generatedTokenList.replaceChildren();

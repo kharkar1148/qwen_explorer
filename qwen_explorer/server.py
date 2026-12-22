@@ -15,13 +15,22 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from .model import Qwen2Numpy
-from .paths import DEFAULT_MODEL_DIR
+from .paths import model_dir_for
+from .profiles import MODEL_PROFILES, format_prompt
 from .ui import LOGIT_LENS_HTML
 
 
 def make_handler(model, max_input_tokens):
     """Create a local HTTP handler. Requests share the model and run one at a time."""
     generation_lock = threading.Lock()
+    mode = getattr(model, "mode", "base")
+    profile = getattr(model, "profile", None)
+    mode_label = profile.label if profile is not None else "Base"
+    ui_page = (
+        LOGIT_LENS_HTML
+        .replace("Local · NumPy", f"{mode_label} · Local · NumPy")
+        .replace("__MODEL_MODE__", mode)
+    )
 
     class RequestHandler(BaseHTTPRequestHandler):
         def log_message(self, _format, *_args):
@@ -46,11 +55,22 @@ def make_handler(model, max_input_tokens):
             self.end_headers()
             self.wfile.write(body)
 
+        def read_assistant_prefix(self, request):
+            """Validate the optional Instruct-only assistant prefix field."""
+            assistant_prefix = request.get("assistant_prefix", "")
+            if not isinstance(assistant_prefix, str):
+                raise ValueError('"assistant_prefix" must be a string.')
+            if assistant_prefix and mode != "instruct":
+                raise ValueError(
+                    '"assistant_prefix" is only supported when the server runs with --mode instruct.'
+                )
+            return assistant_prefix
+
         def do_GET(self):
             """Serve the interactive page or answer a health check."""
             path = urlparse(self.path).path
             if path == "/":
-                self.send_html(200, LOGIT_LENS_HTML)
+                self.send_html(200, ui_page)
             elif path == "/health":
                 self.send_json(200, {"status": "ok"})
             else:
@@ -92,9 +112,16 @@ def make_handler(model, max_input_tokens):
                     raise ValueError('"top_p" must be a number.')
                 if not 0 < top_p <= 1:
                     raise ValueError('"top_p" must be greater than 0 and at most 1.')
+                assistant_prefix = self.read_assistant_prefix(request)
 
                 # Check the prompt length in tokens, not characters, before inference.
-                token_count = len(model.tokenizer.encode(prompt, add_special_tokens=True).ids)
+                # Instruct mode includes chat-template and prefix tokens in this count.
+                token_count = len(
+                    model.tokenizer.encode(
+                        format_prompt(prompt, mode, assistant_prefix),
+                        add_special_tokens=True,
+                    ).ids
+                )
                 if token_count > max_input_tokens:
                     raise ValueError(
                         f"Prompt is {token_count} tokens; limit is {max_input_tokens}. "
@@ -107,6 +134,7 @@ def make_handler(model, max_input_tokens):
                         max_new_tokens=max_new_tokens,
                         temperature=float(temperature),
                         top_p=float(top_p),
+                        assistant_prefix=assistant_prefix,
                     )
                 print(
                     f"Request complete: {prompt_tokens} prompt tokens, "
@@ -118,6 +146,7 @@ def make_handler(model, max_input_tokens):
                     "text": text,
                     "prompt_tokens": prompt_tokens,
                     "generated_tokens": generated_tokens,
+                    "assistant_prefix": assistant_prefix,
                     "metrics": metrics,
                     "tokens": token_details,
                 })
@@ -143,8 +172,14 @@ def make_handler(model, max_input_tokens):
                 top_k = request.get("top_k", 5)
                 if isinstance(top_k, bool) or not isinstance(top_k, int) or not 1 <= top_k <= 10:
                     raise ValueError('"top_k" must be an integer from 1 to 10.')
+                assistant_prefix = self.read_assistant_prefix(request)
 
-                prompt_tokens = len(model.tokenizer.encode(prompt, add_special_tokens=True).ids)
+                prompt_tokens = len(
+                    model.tokenizer.encode(
+                        format_prompt(prompt, mode, assistant_prefix),
+                        add_special_tokens=True,
+                    ).ids
+                )
                 if prompt_tokens > max_input_tokens:
                     raise ValueError(
                         f"Prompt is {prompt_tokens} tokens; limit is {max_input_tokens}. "
@@ -157,11 +192,16 @@ def make_handler(model, max_input_tokens):
                 )
                 started = time.perf_counter()
                 with generation_lock:
-                    results = model.logit_lens(prompt, top_k=top_k)
+                    results = model.logit_lens(
+                        prompt,
+                        top_k=top_k,
+                        assistant_prefix=assistant_prefix,
+                    )
                 elapsed_ms = (time.perf_counter() - started) * 1000
                 print(f"Logit Lens request complete in {elapsed_ms:.1f} ms.", flush=True)
                 self.send_json(200, {
                     "prompt_tokens": prompt_tokens,
+                    "assistant_prefix": assistant_prefix,
                     "elapsed_ms": elapsed_ms,
                     "layers": results,
                 })
@@ -177,7 +217,18 @@ def make_handler(model, max_input_tokens):
 def main():
     """Parse command-line options, load Qwen, and start the local HTTP server."""
     parser = argparse.ArgumentParser(description="Serve Qwen2 locally using NumPy.")
-    parser.add_argument("--model-dir", type=Path, default=DEFAULT_MODEL_DIR)
+    parser.add_argument(
+        "--mode",
+        choices=tuple(MODEL_PROFILES),
+        default="base",
+        help="Model variant: base for text continuation, instruct for chat-formatted prompts (default: base).",
+    )
+    parser.add_argument(
+        "--model-dir",
+        type=Path,
+        default=None,
+        help="Model folder (default: <project>/qwen/<mode>).",
+    )
     parser.add_argument(
         "--host",
         default="127.0.0.1",
@@ -196,7 +247,8 @@ def main():
     if args.max_input_tokens < 1:
         parser.error("--max-input-tokens must be positive")
 
-    model = Qwen2Numpy(args.model_dir, trace_shapes=args.trace_shapes)
+    model_dir = args.model_dir if args.model_dir is not None else model_dir_for(args.mode)
+    model = Qwen2Numpy(model_dir, mode=args.mode, trace_shapes=args.trace_shapes)
     server = ThreadingHTTPServer((args.host, args.port), make_handler(model, args.max_input_tokens))
     print(f"Listening at http://{args.host}:{args.port}", flush=True)
     print("Press Ctrl+C to stop.", flush=True)

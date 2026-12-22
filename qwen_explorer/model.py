@@ -16,13 +16,17 @@ import numpy as np
 from safetensors import safe_open
 from tokenizers import Tokenizer
 
+from .profiles import format_prompt, get_profile
+
 
 class Qwen2Numpy:
     """Small, readable Qwen2 decoder that runs its math with NumPy arrays."""
 
-    def __init__(self, model_dir, trace_shapes=False):
+    def __init__(self, model_dir, mode="base", trace_shapes=False):
         """Read model files and optionally print tensor shapes during the first pass."""
         self.model_dir = Path(model_dir)
+        self.mode = mode
+        self.profile = get_profile(mode)
         self.trace_shapes = trace_shapes
         self._trace_this_forward = False
         self._shape_trace_done = False
@@ -30,8 +34,9 @@ class Qwen2Numpy:
         missing = [name for name in required_files if not (self.model_dir / name).is_file()]
         if missing:
             raise FileNotFoundError(
-                f"Missing model files in {self.model_dir}: {', '.join(missing)}. "
-                "Run `poetry run qwen-download-model` first, "
+                f"Missing {self.profile.label} model files in {self.model_dir}: "
+                f"{', '.join(missing)}. Run "
+                f"`poetry run qwen-download-model --mode {self.mode}` first, "
                 "or pass a valid --model-dir."
             )
         with (self.model_dir / "config.json").open(encoding="utf-8") as file:
@@ -69,6 +74,7 @@ class Qwen2Numpy:
             raise ValueError("num_attention_heads must be divisible by num_key_value_heads.")
 
         print(
+            f"Model mode: {self.profile.label} ({self.mode})\n"
             "Model settings: "
             f"hidden width={self.hidden_size}, layers={self.num_layers}, "
             f"attention heads={self.num_heads}, key/value heads={self.num_kv_heads}, "
@@ -267,19 +273,23 @@ class Qwen2Numpy:
             self._trace_this_forward = False
         return logits, new_key_values
 
-    def logit_lens(self, prompt, top_k=5):
+    def logit_lens(self, prompt, top_k=5, assistant_prefix=""):
         """Show each layer's top next-token guesses using the shared output head.
 
         The Logit Lens is a diagnostic: it applies the model's final RMSNorm and
         output projection to intermediate layer vectors to see how predictions
         change through the network. These are probes, not separate model outputs.
+        In Instruct mode, assistant_prefix pre-fills the assistant's turn.
         """
         if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1:
             raise ValueError("top_k must be a positive integer.")
         if top_k > self.config["vocab_size"]:
             raise ValueError("top_k cannot exceed the model vocabulary size.")
 
-        encoded = self.tokenizer.encode(prompt, add_special_tokens=True)
+        encoded = self.tokenizer.encode(
+            format_prompt(prompt, self.mode, assistant_prefix),
+            add_special_tokens=True,
+        )
         if not encoded.ids:
             raise ValueError("The prompt produced no tokens.")
         if len(encoded.ids) > self.context_limit:
@@ -345,11 +355,18 @@ class Qwen2Numpy:
         probabilities /= probabilities.sum()
         return int(random_generator.choice(len(probabilities), p=probabilities))
 
-    def generate(self, prompt, max_new_tokens=128, temperature=0.7, top_p=0.9):
-        """Generate text and return its timing/speed metrics along with token counts."""
+    def generate(self, prompt, max_new_tokens=128, temperature=0.7, top_p=0.9,
+                 assistant_prefix=""):
+        """Generate text and return its timing/speed metrics along with token counts.
+
+        In Instruct mode, generation continues after assistant_prefix when given.
+        """
         generation_started = time.perf_counter()
         print("\nRequest: converting prompt text into token IDs ...", flush=True)
-        encoded = self.tokenizer.encode(prompt, add_special_tokens=True)
+        encoded = self.tokenizer.encode(
+            format_prompt(prompt, self.mode, assistant_prefix),
+            add_special_tokens=True,
+        )
         input_ids = encoded.ids
         print(f"Request: prompt contains {len(input_ids)} tokens.", flush=True)
         if not input_ids:

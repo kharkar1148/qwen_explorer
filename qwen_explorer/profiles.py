@@ -72,3 +72,96 @@ def format_prompt(prompt, mode, assistant_prefix=""):
         f"<|im_start|>user\n{prompt}<|im_end|>\n"
         f"<|im_start|>assistant\n{assistant_prefix}"
     )
+
+
+def validate_chat_messages(messages):
+    """Validate an Instruct chat history and return clean role/content pairs.
+
+    Messages must be a non-empty list alternating user and assistant, starting
+    and ending with a user message (the message being answered).
+    """
+    if not isinstance(messages, list) or not messages:
+        raise ValueError('"messages" must be a non-empty list of chat messages.')
+    cleaned = []
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict):
+            raise ValueError("Each chat message must be an object with role and content.")
+        role = message.get("role")
+        content = message.get("content")
+        expected_role = "user" if index % 2 == 0 else "assistant"
+        if role not in ("user", "assistant"):
+            raise ValueError('Each chat message role must be "user" or "assistant".')
+        if role != expected_role:
+            raise ValueError(
+                "Chat messages must alternate user and assistant, starting with user."
+            )
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("Each chat message needs non-empty string content.")
+        cleaned.append({"role": role, "content": content.strip()})
+    if len(cleaned) % 2 == 0:
+        raise ValueError("The last chat message must be from the user.")
+    return cleaned
+
+
+def format_chat(messages, mode, summary=""):
+    """Apply the multi-turn Qwen chat template for Instruct chat mode.
+
+    summary, when present, is compacted context from earlier turns and is
+    appended to the system message so it is carried forward in the prompt.
+    """
+    if not isinstance(summary, str):
+        raise ValueError("summary must be a string.")
+    profile = get_profile(mode)
+    if profile.system_prompt is None:
+        raise ValueError("Chat mode is only supported with --mode instruct.")
+    cleaned = validate_chat_messages(messages)
+    system_content = profile.system_prompt
+    summary = summary.strip()
+    if summary:
+        system_content += f"\n\nSummary of earlier conversation:\n{summary}"
+    parts = [f"<|im_start|>system\n{system_content}<|im_end|>\n"]
+    for message in cleaned:
+        parts.append(
+            f"<|im_start|>{message['role']}\n{message['content']}<|im_end|>\n"
+        )
+    parts.append("<|im_start|>assistant\n")
+    return "".join(parts)
+
+
+def trim_chat_messages(messages, mode, max_context_tokens, max_new_tokens,
+                       count_tokens, headroom=0):
+    """Drop oldest complete turns until the chat fits its token budget.
+
+    count_tokens is a callable returning the token count of a formatted prompt.
+    When trimming is needed, enough old turns are removed to leave headroom
+    tokens free so the following turns can reuse the cached prefix instead of
+    rebuilding the prompt on every message.
+    """
+    cleaned = validate_chat_messages(messages)
+    if max_new_tokens < 1:
+        raise ValueError("max_new_tokens must be positive.")
+    if max_new_tokens >= max_context_tokens:
+        raise ValueError(
+            f"max_new_tokens ({max_new_tokens}) must be smaller than the "
+            f"{max_context_tokens}-token chat context."
+        )
+    kept = list(cleaned)
+    prompt_tokens = count_tokens(format_chat(kept, mode))
+    trimmed = 0
+    if prompt_tokens + max_new_tokens <= max_context_tokens:
+        return kept, 0, prompt_tokens
+
+    # Leave room for the reply plus future turns before rebuilding the cache.
+    target = max_context_tokens - max_new_tokens - headroom
+    while len(kept) > 1 and prompt_tokens > target:
+        kept = kept[2:]
+        trimmed += 2
+        prompt_tokens = count_tokens(format_chat(kept, mode))
+    if prompt_tokens + max_new_tokens > max_context_tokens:
+        raise ValueError(
+            f"The latest message is {prompt_tokens} tokens; with a "
+            f"{max_new_tokens}-token reply it exceeds the {max_context_tokens}-token "
+            "chat context. Shorten the message, lower max_new_tokens, or start the "
+            "server with a larger --chat-context-tokens value."
+        )
+    return kept, trimmed, prompt_tokens

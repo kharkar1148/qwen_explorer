@@ -8,10 +8,12 @@ The goal is learning: every matrix operation and generation step is implemented 
 
 - **Two model modes** sharing the same pure-NumPy Qwen2 implementation: **Base** for text continuation and **Instruct** for chat-formatted answers.
 - **Pure-NumPy inference** including attention, RMSNorm, RoPE, and KV caching.
-- **Interactive browser UI** with two separate tabs:
+- **Interactive browser UI** with separate tabs:
   - **Layer tracing** — a Logit Lens view with a layer slider, play/pause, final greedy prediction, probability bars, and a heatmap.
   - **Next tokens** — generate up to 5–20 new tokens after the prompt in steps of 5, greedily, and inspect the continuation and individual tokens.
-- **HTTP API** with `/generate` and `/logit-lens` endpoints, generation timings, and token details.
+  - **Chat** (Instruct mode only) — a multi-turn chat with streamed replies, per-turn context-budget meters, automatic compaction of older turns into a summary, and per-reply speed metrics.
+  - **Architecture** — an interactive, layer-by-layer walkthrough of every math operation applied to the input token vectors, with clickable explanations and live shapes for a chosen sequence length.
+- **Flask server** serving a Jinja HTML template plus separate static CSS/JS assets, with `/generate`, `/logit-lens`, `/chat`, `/chat/reset`, and `/architecture` API endpoints, generation timings, and token details.
 - **CLI Logit Lens** for inspecting a prompt directly from the terminal.
 - **Optional shape tracing** for seeing matrix multiplication dimensions during the forward pass.
 - **Reproducible model download** pinned to Hugging Face revisions with SHA-256 verification.
@@ -101,6 +103,7 @@ If you use a custom model folder, pass its exact path to `qwen-explorer` or `qwe
 - **Base (`--mode base`)** keeps your prompt as plain text and predicts a continuation. This is the default and matches the original behavior.
 - **Instruct (`--mode instruct`)** loads the Instruct weights, applies the Qwen chat template automatically (`system` message, `user` message, then an `assistant` start), and stops at its `<|im_end|>` token. Both Logit Lens and generation receive the formatted prompt; the formatted system and user tokens are included in `prompt_tokens`.
 - Both Instruct tabs expose an optional **Assistant prefix** field. Text entered there is placed *inside* the assistant turn (for example `The` after `<|im_start|>assistant\n`), so Logit Lens traces the token that follows it and generation continues from it. This is different from appending text to the user prompt.
+- **Chat** is only shown in Instruct mode. It sends the full alternating user/assistant history through the Qwen chat template, streams the reply, and reuses the previous turn's KV cache for the matching token prefix so follow-up turns do not reprocess the whole conversation.
 
 The browser header shows the active mode. One server loads one mode at a time. To compare modes, you can run two servers on different ports if you have enough RAM:
 
@@ -127,6 +130,41 @@ A Logit Lens result is a probe: it applies the model's final RMSNorm and output 
 
 Enter a prompt and choose a maximum of **5, 10, 15, or 20 new tokens** to generate. The limit counts tokens produced after the prompt, not the prompt itself; generation can still stop earlier when the model emits its end token. This tab uses the normal generation path with greedy decoding (`temperature=0`) and does not collect layer traces.
 
+### Chat (Instruct mode)
+
+The **Chat** tab is available when the server runs with `--mode instruct`.
+
+- Type a message, choose a maximum reply length (`64` to `1024` tokens), and optionally pick a temperature. Replies stream into the conversation as they are generated.
+- A **context budget meter** at the top of the chat shows the current consumed / total tokens and percentage. It fills as the prompt is processed and after the reply is added.
+- **Each turn** also shows its own context line and progress bar: `Turn context: prompt + reply = used / budget tokens (%)`, along with generated tokens, decode speed, reused prompt tokens, and compaction time when applicable.
+- The whole conversation is tracked in the browser and sent on each turn. When history plus the next reply would exceed the budget, the server **compacts** the conversation: the oldest complete user/assistant turns are summarized by the model into a bounded summary, the recent turns are kept verbatim, and the compacted prompt is rebuilt. The summary is carried forward in the system message on later turns. Compaction happens in the same cached conversation (so it does not re-prefill the whole history), and it leaves headroom for the following turns.
+- A **Compacted earlier conversation** card appears above the messages with the summary's token count and a collapsible view of the summary text. The compacted bubbles are removed from the active chat, and the reply notes how many older messages were compacted.
+- **Clear chat** empties the conversation, resets the summary, and clears the server-side cache.
+
+#### Suggested context size and speed
+
+The chat budget is controlled by `--chat-context-tokens` (default **8192** tokens, including history and the reply). Single-token decode slows down as the KV cache grows. Measured on an Apple M2 (8 cores, NumPy float32, this repo's forward pass):
+
+| Context length | Decode speed |
+| --- | --- |
+| 2,048 tokens | ~18 tokens/s |
+| 4,096 tokens | ~12 tokens/s |
+| 8,192 tokens | ~9.6 tokens/s |
+| 16,384 tokens | ~6.2 tokens/s |
+| 32,768 tokens | ~2.7 tokens/s |
+
+For at least **4–5 generated tokens per second**, keep the chat budget at or below **16,384 tokens** (about 6 tokens/s here). **8192** is the default because it keeps a comfortable margin above 5 tokens/s and limits memory use. On slower CPUs, lower it further. Note that loading a large existing history for the first time (or rebuilding after compaction) is a prompt/prefill pass and is slower than 1-token-at-a-time decoding. Compaction keeps only a small slice of recent turns verbatim so that rebuild stays quick, and summarization stops early at the end-of-turn token (and reuses the cached conversation prefix when available).
+
+### Architecture
+
+The **Architecture** tab shows the operations applied to the input token vectors, stage by stage:
+
+- **Input & embedding** — token IDs to `[T, hidden]` vectors.
+- **Transformer layer ×24** — RMSNorm, Q/K/V projections (including the grouped-query 14:2 ratio), RoPE, causal masking, attention scores, softmax, weighted value sum, output projection and residual, then the gated MLP (gate/up projections, SiLU, elementwise multiply, down projection, residual).
+- **Final norm & output** — final RMSNorm, tied vocabulary projection, and softmax/sampling.
+
+Use the input-token (`T`) field to change the sequence length: every operation's input/output shapes update from the model config. Use the layer slider or numbered layer grid to step through layers 1–24. Because all layers share the same graph, selecting a layer shows what actually differs — its real tensor prefix, parameter count, and weight statistics (RMS, mean |weight|, max |weight|) computed from the loaded weights, plus per-operation weight RMS values in the cards and a tensor weight box in the detail panel. The first `/architecture` request computes and caches these statistics (about 1.3 s on an M2); later requests are instant. Click any operation card to open a side panel with its plain-language meaning, formula, shapes, and model-specific notes (for example `ε`, `rope_theta`, head counts, and vocabulary size).
+
 ## API
 
 The server binds to `127.0.0.1:8000` by default. It has no authentication or rate limiting, so keep it on localhost unless you add protection.
@@ -139,6 +177,9 @@ The server binds to `127.0.0.1:8000` by default. It has no authentication or rat
 | `GET` | `/health` | Returns `{"status": "ok"}` |
 | `POST` | `/generate` | Generate a continuation from a prompt |
 | `POST` | `/logit-lens` | Return layer-wise top next-token guesses |
+| `POST` | `/chat` | Multi-turn Instruct chat, streamed as NDJSON by default |
+| `POST` | `/chat/reset` | Forget the cached chat prefix |
+| `GET` | `/architecture` | Model dimensions and the layer-by-layer operation graph |
 
 ### Generate tokens
 
@@ -180,6 +221,55 @@ curl http://127.0.0.1:8000/logit-lens \
 
 `top_k` must be an integer from 1 to 10. In Instruct mode, you can also pass `"assistant_prefix":"The"` to trace the token that follows `The` inside the assistant turn. The response contains `prompt_tokens`, `assistant_prefix`, `elapsed_ms`, and a `layers` list covering `embeddings` and each transformer layer. Each layer contains `top_tokens` with `token_id`, `token`, and `probability`.
 
+### Chat API
+
+`/chat` works only when the server runs with `--mode instruct`. Request fields:
+
+- `messages` (required): non-empty list alternating `user` and `assistant` messages, starting and ending with a `user` message. Each item is `{"role": "user" | "assistant", "content": "..."}`. Send the uncompacted recent turns here; older compacted turns are represented by `summary`.
+- `summary` (optional, default `""`): compacted context from earlier turns. When present it is appended to the system message and carried forward. Re-send the `summary` returned by the previous response.
+- `max_new_tokens` (optional, default `256`): integer from 1 to 2048.
+- `temperature` (optional, default `0.7`): 0 to 2. Use `0` for greedy selection.
+- `top_p` (optional, default `0.9`): greater than 0 and at most 1.
+- `stream` (optional, default `true`): when true, the response is newline-delimited JSON (NDJSON). Possible events in order: `{"type":"compact","summary":...,"summary_tokens":...,"compacted_messages":...}` when older turns were compacted, `{"type":"start","prompt_tokens":...,"max_context_tokens":...,"summary":...,"summary_tokens":...,"compacted_messages":...,"cached_prompt_tokens":...,"max_new_tokens":...}` right before reply decoding, zero or more `{"type":"token","text":"..."}` events, then one `{"type":"done", ...}` event. When false, the full result is returned as one JSON object.
+
+When history plus the requested reply would exceed the configured chat budget, the server compacts older complete turns: it asks the model to summarize them (plus any prior `summary`) into a bounded summary, keeps only recent turns verbatim, and includes the new summary in the system message. The summarization turn reuses the cached conversation prefix when possible. If even the latest user message plus the reply cannot fit, the request fails with a clear error.
+
+The `done`/non-stream result includes `text`, `prompt_tokens`, `generated_tokens`, `kept_messages` (recent uncompacted history actually sent), `summary`, `summary_tokens`, `compacted_messages` (number of older messages folded into `summary` this request), `metrics`, `max_context_tokens`, and `context_tokens`. Metrics include `cached_prompt_tokens` (prefix reused from the previous turn), `compaction_ms` (time spent summarizing when compaction ran), and the same timing/speed fields as `/generate`.
+
+```bash
+# Stream a reply (no -N needed; NDJSON lines arrive as tokens are generated).
+curl -N http://127.0.0.1:8000/chat \
+  -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"What is the capital of France?"}],"max_new_tokens":64,"temperature":0}'
+
+# Non-streaming request for the full JSON result.
+curl http://127.0.0.1:8000/chat \
+  -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Hi"}],"max_new_tokens":32,"stream":false}'
+
+# Clear the cached chat prefix.
+curl -X POST http://127.0.0.1:8000/chat/reset
+```
+
+Send the previous `summary`, `kept_messages` plus the new assistant reply and next user message on each turn to keep the server's prefix cache reusable.
+
+When compaction runs, the server returns a new `summary` and a shorter `kept_messages` list. Replace your local history with `kept_messages` and send `summary` on later turns.
+
+```bash
+# Compaction example: the server folds older turns into summary when the budget is crossed.
+curl -N http://127.0.0.1:8000/chat \
+  -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"..."},{"role":"assistant","content":"..."},{"role":"user","content":"New question"}],"summary":"","max_new_tokens":128}'
+```
+
+### Architecture API
+
+```bash
+curl 'http://127.0.0.1:8000/architecture?tokens=8'
+```
+
+`tokens` is optional (default `8`), an integer from 1 to the model's context limit. The response includes `model_name`, `dimensions`, `sequence_length`, `stages` (`embedding`, `layer`, `output`), `layers` (24 layer entries), and `global_ops`. Each stage has `id`, `label`, `repeat`, `note`, and an `ops` list. Each operation has `id`, `name`, `category`, `short`, `formula`, `input_shape`, `output_shape`, `summary`, `detail`, and `tip`, with shapes already resolved for `tokens`. Each `layers` entry has `layer`, `prefix`, `parameter_count`, aggregate weight statistics, and per-operation tensor names, shapes, and stats (`weight_name`, `weight_shape`, `weight_rms`, `weight_abs_mean`, `weight_max_abs`, and bias fields where present). With the loaded model these come from the real float32 weights.
+
 ## Terminal Logit Lens
 
 ```bash
@@ -204,6 +294,7 @@ poetry run qwen-explorer --help
 | `--host` | `127.0.0.1` | Address to listen on |
 | `--port` | `8000` | HTTP port |
 | `--max-input-tokens` | `4096` | Prompt-token limit |
+| `--chat-context-tokens` | `8192` | Chat history + reply token budget (use up to `16384` for ≥5 tokens/s on an M2) |
 | `--trace-shapes` | off | Print matrix/vector dimensions for the first forward pass |
 
 ## How inference works
@@ -220,6 +311,7 @@ The implementation loads the original bfloat16 weights and converts them to floa
 
 - **Base** continues text and may produce quiz-like or unexpected continuations. **Instruct** follows the Qwen chat format and is the mode to use for answers.
 - In Instruct mode, Logit Lens shows predictions after the formatted system and user messages, so its prompt-token count is larger than the visible prompt.
+- **No third-party browser requests:** the UI uses locally served CSS/JS and system fonts only — no Google Fonts, CDNs, analytics, or external assets. `/architecture` metadata is local, and Flask sends a self-only Content-Security-Policy plus `Referrer-Policy: no-referrer`. The only network access in the project is the explicit `qwen-download-model` CLI fetching pinned model files from Hugging Face; inference runs fully offline once downloaded.
 - Requests are processed one at a time because they share one model instance.
 - Only Qwen2 models with tied input/output embeddings are supported by the current implementation.
 - Model files are not part of this repository; they are downloaded directly from Hugging Face under the Qwen models' Apache 2.0 license.
@@ -234,13 +326,18 @@ The implementation loads the original bfloat16 weights and converts them to floa
 ├── qwen_explorer/                 # Installable application package
 │   ├── __init__.py
 │   ├── __main__.py                # `python -m qwen_explorer` entry point
+│   ├── architecture.py            # Architecture tab operation metadata and shapes
 │   ├── download.py                # Pinned downloader + checksum verification
 │   ├── logit_lens.py              # Terminal Logit Lens utility
 │   ├── model.py                   # Pure-NumPy Qwen2 inference and Logit Lens
 │   ├── paths.py                   # Shared project paths
 │   ├── profiles.py                # Base/Instruct pins and chat template
-│   ├── server.py                  # HTTP API, server, and browser entry point
-│   └── ui.py                      # Interactive browser UI
+│   ├── server.py                  # Flask app, API routes, and CLI entry point
+│   ├── templates/
+│   │   └── index.html             # Jinja page template for the browser UI
+│   └── static/
+│       ├── app.js                 # Interactive browser UI logic
+│       └── styles.css             # Browser UI styles
 ├── tests/
 │   └── test_smoke.py              # Model-free API and UI smoke tests
 ├── .github/workflows/ci.yml       # Syntax, metadata, and smoke tests

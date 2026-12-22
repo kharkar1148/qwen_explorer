@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Qwen Model Explorer</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+</head>
+<body data-mode="{{ mode }}" data-chat-context-tokens="{{ chat_context_tokens }}">
+  <main>
+    <header class="hero">
+      <div>
+        <p class="eyebrow">Local inference playground</p>
+        <h1>Qwen Model Explorer</h1>
+        <p class="subtitle">Explore the model's layer-by-layer guesses, generate a short continuation, or chat with the Instruct model.</p>
+      </div>
+      <span class="runtime-pill">{{ mode_label }} · Local · NumPy</span>
+    </header>
+    <div class="tabbar" role="tablist" aria-label="Choose a view">
+      <button id="tab-chat" class="tab-button instruct-only" type="button" role="tab" aria-controls="chat-panel" aria-selected="true" hidden>Chat</button>
+      <button id="tab-arch" class="tab-button" type="button" role="tab" aria-controls="arch-panel" aria-selected="false">Architecture</button>
+      <button id="tab-lens" class="tab-button" type="button" role="tab" aria-controls="lens-panel" aria-selected="false">Layer tracing</button>
+      <button id="tab-generate" class="tab-button" type="button" role="tab" aria-controls="generate-panel" aria-selected="false">Next tokens</button>
+    </div>
+
+    <section id="lens-panel" class="tab-panel" role="tabpanel" aria-labelledby="tab-lens">
+      <section class="panel">
+        <form id="lens-form">
+          <label for="lens-prompt">Prompt to trace</label>
+          <textarea id="lens-prompt" required>The sun rises in the</textarea>
+          <div class="prefix-wrap instruct-only" hidden>
+            <label for="lens-prefix">Assistant prefix (optional)</label>
+            <input id="lens-prefix" class="text-input" type="text" autocomplete="off" spellcheck="false" placeholder="For example: The">
+            <p class="field-hint">Placed inside the assistant turn. The next-token prediction continues after this prefix.</p>
+          </div>
+          <div class="controls">
+            <div>
+              <label for="top-k">Guesses per layer</label>
+              <select id="top-k">
+                <option>3</option><option selected>5</option><option>8</option><option>10</option>
+              </select>
+            </div>
+            <button id="run" class="primary-button" type="submit">Trace the prompt</button>
+          </div>
+          <p class="form-hint">Runs one model pass and compares the next-token guesses at every layer.</p>
+        </form>
+        <div id="lens-status" role="status" aria-live="polite"></div>
+      </section>
+      <section id="logit-results" class="result-panel" hidden>
+        <p class="hint">Layer tracing projects each layer's internal values into next-token guesses. It is a useful view of changing predictions, not a direct view of the model's thoughts.</p>
+        <div id="summary" class="summary"></div>
+        <section id="final-prediction" class="final-prediction" hidden aria-live="polite">
+          <div>
+            <div class="final-label">Final layer · greedy prediction</div>
+            <div id="final-token"></div>
+            <div id="final-token-meta"></div>
+          </div>
+          <div class="final-note">This is the last layer's highest-probability next token. If generation uses temperature sampling, it may choose a different token.</div>
+        </section>
+        <section id="explorer" class="explorer" hidden>
+          <section class="panel" aria-label="Selected layer predictions">
+            <div class="layer-nav">
+              <div>
+                <label for="layer-range">Selected stage</label>
+                <strong id="layer-name">Embeddings</strong>
+              </div>
+              <div class="nav-buttons">
+                <button id="previous-layer" type="button" aria-label="Previous layer">←</button>
+                <button id="play-layers" type="button" aria-label="Play layer animation">▶</button>
+                <button id="next-layer" type="button" aria-label="Next layer">→</button>
+              </div>
+            </div>
+            <input id="layer-range" type="range" min="0" max="0" value="0" aria-label="Select a model layer">
+            <div id="layer-detail" class="layer"></div>
+          </section>
+          <section class="panel" aria-label="Token probability heatmap">
+            <h2>How candidate tokens change across layers</h2>
+            <p class="hint">Columns show up to 12 tokens that appeared in a layer's top guesses. A dash means the token was outside that layer's displayed top-k, not that its probability was zero. Click a row to inspect that layer above.</p>
+            <div class="heat-legend"><span>Lower relative probability</span><span class="heat-legend-swatch"></span><span>Higher</span></div>
+            <div id="heatmap" class="heatmap-wrap"></div>
+          </section>
+        </section>
+      </section>
+    </section>
+
+    <section id="generate-panel" class="tab-panel" role="tabpanel" aria-labelledby="tab-generate" hidden>
+      <section class="panel">
+        <form id="generate-form">
+          <label for="generate-prompt">Prompt to continue</label>
+          <textarea id="generate-prompt" required>The sun rises in the</textarea>
+          <div class="prefix-wrap instruct-only" hidden>
+            <label for="generate-prefix">Assistant prefix (optional)</label>
+            <input id="generate-prefix" class="text-input" type="text" autocomplete="off" spellcheck="false" placeholder="For example: The">
+            <p class="field-hint">Placed inside the assistant turn before generation. Generated text continues after this prefix.</p>
+          </div>
+          <div class="controls">
+            <div>
+              <label for="next-k">Max new tokens (5–20)</label>
+              <select id="next-k">
+                <option>5</option><option>10</option>
+                <option>15</option><option selected>20</option>
+              </select>
+            </div>
+            <button id="run-generate" class="primary-button" type="submit">Generate tokens</button>
+          </div>
+          <p class="form-hint">Generates up to the chosen number of new tokens after the prompt, stopping early at the end token. Prompt tokens are not counted. Greedy decoding picks the most likely next token at each step.</p>
+        </form>
+        <div id="generate-status" role="status" aria-live="polite"></div>
+      </section>
+      <section id="generation-results" class="result-panel" hidden aria-label="Generated tokens">
+        <div class="panel">
+          <h2>Generated continuation</h2>
+          <pre id="generated-text"></pre>
+          <p id="generation-summary" class="hint"></p>
+        </div>
+        <div class="panel">
+          <h2>Individual tokens</h2>
+          <p class="hint">Each chip is one token selected by the model, in order. Spaces at the start of a token are shown as quoted text.</p>
+          <div id="generated-token-list" class="token-list"></div>
+        </div>
+      </section>
+    </section>
+
+    <section id="arch-panel" class="tab-panel" role="tabpanel" aria-labelledby="tab-arch" hidden>
+      <section class="panel">
+        <div class="arch-header">
+          <div>
+            <h2>Model architecture</h2>
+            <p class="hint">Follow the input token vectors through the model one stage at a time. Click any operation to see the math it performs.</p>
+          </div>
+          <div class="arch-token-control">
+            <label for="arch-tokens">Input tokens (T)</label>
+            <input id="arch-tokens" class="text-input arch-tokens-input" type="number" min="1" max="32768" step="1" value="8" aria-label="Number of input tokens">
+          </div>
+        </div>
+        <div id="arch-dims" class="summary"></div>
+        <div id="arch-status" role="status" aria-live="polite"></div>
+        <div class="arch-stage-bar" aria-label="Choose an architecture stage">
+          <button class="arch-stage-button" type="button" data-stage="embedding" aria-pressed="false">Input &amp; embedding</button>
+          <button class="arch-stage-button" type="button" data-stage="layer" aria-pressed="true">Transformer layer ×24</button>
+          <button class="arch-stage-button" type="button" data-stage="output" aria-pressed="false">Final norm &amp; output</button>
+        </div>
+        <div id="arch-layer-picker" class="arch-layer-picker">
+          <label for="arch-layer-range">Layer <strong id="arch-layer-label">1</strong> of 24</label>
+          <input id="arch-layer-range" type="range" min="1" max="24" value="1" aria-label="Select a transformer layer">
+          <div id="arch-layer-grid" class="arch-layer-grid"></div>
+          <div id="arch-layer-info" class="arch-layer-info" aria-live="polite"></div>
+        </div>
+      </section>
+      <div class="arch-workspace">
+        <section class="panel arch-flow-panel" aria-label="Operations in the selected stage">
+          <h2 id="arch-stage-title">Transformer layer</h2>
+          <p id="arch-stage-note" class="hint arch-stage-note"></p>
+          <div id="arch-flow" class="arch-flow"></div>
+        </section>
+        <aside class="panel arch-detail-panel" aria-live="polite" aria-label="Selected operation explanation">
+          <div id="arch-detail"></div>
+        </aside>
+      </div>
+    </section>
+
+    <section id="chat-panel" class="tab-panel instruct-only" role="tabpanel" aria-labelledby="tab-chat" hidden>
+      <section class="panel">
+        <div class="chat-context-meter" aria-live="polite">
+          <div class="chat-context-row">
+            <span id="chat-context-label">Context budget: 0 / {{ chat_context_tokens }} tokens</span>
+            <span id="chat-context-percent">0%</span>
+          </div>
+          <div class="chat-budget-track">
+            <div id="chat-context-fill" class="chat-budget-fill"></div>
+          </div>
+        </div>
+        <div id="chat-messages" class="chat-messages" aria-live="polite">
+          <div id="chat-summary-card" class="chat-summary-card" hidden>
+            <div class="chat-summary-heading">Compacted earlier conversation</div>
+            <div id="chat-summary-meta" class="chat-summary-meta"></div>
+            <details>
+              <summary>Show summary</summary>
+              <pre id="chat-summary-text"></pre>
+            </details>
+          </div>
+          <p class="hint chat-empty">Start a conversation with the Instruct model. Replies stream token by token and the recent turns are sent as chat history.</p>
+        </div>
+        <p id="chat-context-note" class="hint chat-context-note">Context budget: <strong>{{ chat_context_tokens }}</strong> tokens per turn (history + reply). When the conversation crosses it, older turns are compacted into a model-written summary and the recent turns are kept verbatim.</p>
+        <form id="chat-form">
+          <label for="chat-input">Message</label>
+          <textarea id="chat-input" class="chat-input" required placeholder="Ask the Instruct model something..." rows="3"></textarea>
+          <div class="controls chat-controls">
+            <div>
+              <label for="chat-max-tokens">Max reply tokens</label>
+              <select id="chat-max-tokens">
+                <option>64</option><option>128</option><option selected>256</option>
+                <option>512</option><option>1024</option>
+              </select>
+            </div>
+            <div>
+              <label for="chat-temperature">Temperature</label>
+              <select id="chat-temperature">
+                <option value="0">0 (greedy)</option>
+                <option value="0.3">0.3</option>
+                <option value="0.7" selected>0.7</option>
+                <option value="1">1.0</option>
+              </select>
+            </div>
+            <button id="chat-send" class="primary-button" type="submit">Send</button>
+            <button id="chat-clear" class="secondary-button" type="button">Clear chat</button>
+          </div>
+          <p class="form-hint">Uses the normal Qwen chat template across turns and stops at the end-of-turn token. Each reply shows the budget it consumed, and a budget crossing triggers compaction (which adds a one-time summary pass). On an Apple M2, 8192 tokens of context decodes around 9–10 tokens/s; 16384 stays around 6 tokens/s, while 32768 drops below 3 tokens/s.</p>
+        </form>
+        <div id="chat-status" role="status" aria-live="polite"></div>
+      </section>
+    </section>
+  </main>
+  <script src="{{ url_for('static', filename='app.js') }}" defer></script>
+</body>
+</html>

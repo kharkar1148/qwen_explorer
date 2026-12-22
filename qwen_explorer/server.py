@@ -1,4 +1,4 @@
-"""Local HTTP server, API endpoints, and command-line entry point.
+"""Flask server, API endpoints, and command-line entry point.
 
 Start the server with:
     poetry run qwen-explorer
@@ -8,214 +8,408 @@ The browser UI is served at http://127.0.0.1:8000/ by default.
 
 import argparse
 import json
+import logging
+import queue
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
 
+from flask import Flask, Response, jsonify, render_template, request
+
+from .architecture import architecture_info, architecture_weight_stats
 from .model import Qwen2Numpy
 from .paths import model_dir_for
-from .profiles import MODEL_PROFILES, format_prompt
-from .ui import LOGIT_LENS_HTML
+from .profiles import MODEL_PROFILES, format_prompt, validate_chat_messages
 
 
-def make_handler(model, max_input_tokens):
-    """Create a local HTTP handler. Requests share the model and run one at a time."""
+DEFAULT_CHAT_CONTEXT_TOKENS = 8192
+
+
+def create_app(model, max_input_tokens, chat_context_tokens=DEFAULT_CHAT_CONTEXT_TOKENS):
+    """Create the Flask app serving the browser UI and inference APIs."""
+    app = Flask(__name__, template_folder="templates", static_folder="static")
+    app.config["MAX_CONTENT_LENGTH"] = 1_000_000
     generation_lock = threading.Lock()
+    architecture_stats_lock = threading.Lock()
+    architecture_stats = None
     mode = getattr(model, "mode", "base")
     profile = getattr(model, "profile", None)
     mode_label = profile.label if profile is not None else "Base"
-    ui_page = (
-        LOGIT_LENS_HTML
-        .replace("Local · NumPy", f"{mode_label} · Local · NumPy")
-        .replace("__MODEL_MODE__", mode)
-    )
 
-    class RequestHandler(BaseHTTPRequestHandler):
-        def log_message(self, _format, *_args):
-            """Silence the base server's per-request log lines."""
-            return
+    def json_error(message, status=400):
+        """Return a consistent JSON error response."""
+        return jsonify({"error": message}), status
 
-        def send_json(self, status, payload):
-            """Send a Python dictionary to the client as a JSON response."""
-            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+    def json_body():
+        """Read a JSON object request body, accepting any content type."""
+        payload = request.get_json(force=True, silent=True)
+        if not isinstance(payload, dict):
+            raise ValueError("The JSON body must be an object.")
+        return payload
 
-        def send_html(self, status, page):
-            """Send the built-in browser interface as an HTML response."""
-            body = page.encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+    def read_assistant_prefix(payload):
+        """Validate the optional Instruct-only assistant prefix field."""
+        assistant_prefix = payload.get("assistant_prefix", "")
+        if not isinstance(assistant_prefix, str):
+            raise ValueError('"assistant_prefix" must be a string.')
+        if assistant_prefix and mode != "instruct":
+            raise ValueError(
+                '"assistant_prefix" is only supported when the server runs with --mode instruct.'
+            )
+        return assistant_prefix
 
-        def read_assistant_prefix(self, request):
-            """Validate the optional Instruct-only assistant prefix field."""
-            assistant_prefix = request.get("assistant_prefix", "")
-            if not isinstance(assistant_prefix, str):
-                raise ValueError('"assistant_prefix" must be a string.')
-            if assistant_prefix and mode != "instruct":
+    def read_sampling_options(payload, default_max_new_tokens):
+        """Validate max_new_tokens, temperature, and top_p shared by generation routes."""
+        max_new_tokens = payload.get("max_new_tokens", default_max_new_tokens)
+        if isinstance(max_new_tokens, bool) or not isinstance(max_new_tokens, int):
+            raise ValueError('"max_new_tokens" must be an integer.')
+        if not 1 <= max_new_tokens <= 2048:
+            raise ValueError('"max_new_tokens" must be from 1 to 2048.')
+        temperature = payload.get("temperature", 0.7)
+        if isinstance(temperature, bool) or not isinstance(temperature, (int, float)):
+            raise ValueError('"temperature" must be a number.')
+        if not 0 <= temperature <= 2:
+            raise ValueError('"temperature" must be from 0 to 2; use 0 for greedy output.')
+        top_p = payload.get("top_p", 0.9)
+        if isinstance(top_p, bool) or not isinstance(top_p, (int, float)):
+            raise ValueError('"top_p" must be a number.')
+        if not 0 < top_p <= 1:
+            raise ValueError('"top_p" must be greater than 0 and at most 1.')
+        return max_new_tokens, float(temperature), float(top_p)
+
+    @app.get("/")
+    def index():
+        """Serve the interactive browser UI."""
+        return render_template(
+            "index.html",
+            mode=mode,
+            mode_label=mode_label,
+            chat_context_tokens=chat_context_tokens,
+        )
+
+    @app.get("/health")
+    def health():
+        """Return a small health check."""
+        return jsonify({"status": "ok"})
+
+    def get_architecture_stats():
+        """Lazily compute and cache real per-layer weight statistics once."""
+        nonlocal architecture_stats
+        if architecture_stats is None:
+            with architecture_stats_lock:
+                if architecture_stats is None:
+                    weights = getattr(model, "weights", None)
+                    if isinstance(weights, dict) and weights:
+                        started = time.perf_counter()
+                        architecture_stats = architecture_weight_stats(weights)
+                        elapsed = (time.perf_counter() - started) * 1000
+                        print(
+                            f"Architecture: computed layer weight statistics in {elapsed:.1f} ms.",
+                            flush=True,
+                        )
+                    else:
+                        architecture_stats = {}
+        return architecture_stats
+
+    @app.get("/architecture")
+    def architecture():
+        """Return model dimensions and the layer-by-layer operation graph."""
+        try:
+            raw_tokens = request.args.get("tokens", "8")
+            try:
+                tokens = int(raw_tokens)
+            except (TypeError, ValueError):
+                raise ValueError('"tokens" must be an integer.')
+            stats = get_architecture_stats()
+            return jsonify(
+                architecture_info(getattr(model, "config", None), tokens, stats)
+            )
+        except ValueError as error:
+            return json_error(str(error))
+
+    @app.post("/generate")
+    def generate():
+        """Generate a continuation for a plain prompt or Instruct user message."""
+        try:
+            payload = json_body()
+            prompt = payload.get("prompt")
+            if not isinstance(prompt, str) or not prompt.strip():
+                raise ValueError('Provide a non-empty string field named "prompt".')
+            max_new_tokens, temperature, top_p = read_sampling_options(payload, 128)
+            assistant_prefix = read_assistant_prefix(payload)
+
+            # Check prompt length in tokens before inference. Instruct mode also
+            # counts chat-template and assistant-prefix tokens.
+            token_count = len(
+                model.tokenizer.encode(
+                    format_prompt(prompt, mode, assistant_prefix),
+                    add_special_tokens=True,
+                ).ids
+            )
+            if token_count > max_input_tokens:
                 raise ValueError(
-                    '"assistant_prefix" is only supported when the server runs with --mode instruct.'
+                    f"Prompt is {token_count} tokens; limit is {max_input_tokens}. "
+                    "Use a shorter prompt."
                 )
-            return assistant_prefix
 
-        def do_GET(self):
-            """Serve the interactive page or answer a health check."""
-            path = urlparse(self.path).path
-            if path == "/":
-                self.send_html(200, ui_page)
-            elif path == "/health":
-                self.send_json(200, {"status": "ok"})
-            else:
-                self.send_json(404, {"error": "Try GET /, GET /health, or POST /generate."})
-
-        def do_POST(self):
-            """Handle text generation or a Logit Lens diagnostic request."""
-            path = urlparse(self.path).path
-            if path == "/logit-lens":
-                self.handle_logit_lens()
-                return
-            if path != "/generate":
-                self.send_json(404, {"error": "Try POST /generate."})
-                return
-
-            try:
-                length = int(self.headers.get("Content-Length", "0"))
-                if length <= 0 or length > 1_000_000:
-                    raise ValueError("Request body must be between 1 byte and 1 MB.")
-                request = json.loads(self.rfile.read(length))
-                if not isinstance(request, dict):
-                    raise ValueError("The JSON body must be an object.")
-
-                prompt = request.get("prompt")
-                if not isinstance(prompt, str) or not prompt.strip():
-                    raise ValueError('Provide a non-empty string field named "prompt".')
-                max_new_tokens = request.get("max_new_tokens", 128)
-                if isinstance(max_new_tokens, bool) or not isinstance(max_new_tokens, int):
-                    raise ValueError('"max_new_tokens" must be an integer.')
-                if not 1 <= max_new_tokens <= 2048:
-                    raise ValueError('"max_new_tokens" must be from 1 to 2048.')
-                temperature = request.get("temperature", 0.7)
-                if isinstance(temperature, bool) or not isinstance(temperature, (int, float)):
-                    raise ValueError('"temperature" must be a number.')
-                if not 0 <= temperature <= 2:
-                    raise ValueError('"temperature" must be from 0 to 2; use 0 for greedy output.')
-                top_p = request.get("top_p", 0.9)
-                if isinstance(top_p, bool) or not isinstance(top_p, (int, float)):
-                    raise ValueError('"top_p" must be a number.')
-                if not 0 < top_p <= 1:
-                    raise ValueError('"top_p" must be greater than 0 and at most 1.')
-                assistant_prefix = self.read_assistant_prefix(request)
-
-                # Check the prompt length in tokens, not characters, before inference.
-                # Instruct mode includes chat-template and prefix tokens in this count.
-                token_count = len(
-                    model.tokenizer.encode(
-                        format_prompt(prompt, mode, assistant_prefix),
-                        add_special_tokens=True,
-                    ).ids
+            with generation_lock:
+                text, prompt_tokens, generated_tokens, metrics, token_details = model.generate(
+                    prompt,
+                    max_new_tokens=max_new_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    assistant_prefix=assistant_prefix,
                 )
-                if token_count > max_input_tokens:
-                    raise ValueError(
-                        f"Prompt is {token_count} tokens; limit is {max_input_tokens}. "
-                        "Use a shorter prompt."
-                    )
+            print(
+                f"Request complete: {prompt_tokens} prompt tokens, "
+                f"{generated_tokens} generated tokens, "
+                f"{metrics['tokens_per_second']:.2f} generated tokens/s.",
+                flush=True,
+            )
+            return jsonify({
+                "text": text,
+                "prompt_tokens": prompt_tokens,
+                "generated_tokens": generated_tokens,
+                "assistant_prefix": assistant_prefix,
+                "metrics": metrics,
+                "tokens": token_details,
+            })
+        except ValueError as error:
+            return json_error(str(error))
+        except Exception as error:
+            print(f"Generation request failed: {error}", flush=True)
+            return json_error("Model generation failed; check the server terminal.", 500)
 
-                with generation_lock:
-                    text, prompt_tokens, generated_tokens, metrics, token_details = model.generate(
-                        prompt,
+    @app.post("/logit-lens")
+    def logit_lens():
+        """Validate a Logit Lens request and return layer-wise token guesses."""
+        try:
+            payload = json_body()
+            prompt = payload.get("prompt")
+            if not isinstance(prompt, str) or not prompt.strip():
+                raise ValueError('Provide a non-empty string field named "prompt".')
+            top_k = payload.get("top_k", 5)
+            if isinstance(top_k, bool) or not isinstance(top_k, int) or not 1 <= top_k <= 10:
+                raise ValueError('"top_k" must be an integer from 1 to 10.')
+            assistant_prefix = read_assistant_prefix(payload)
+
+            prompt_tokens = len(
+                model.tokenizer.encode(
+                    format_prompt(prompt, mode, assistant_prefix),
+                    add_special_tokens=True,
+                ).ids
+            )
+            if prompt_tokens > max_input_tokens:
+                raise ValueError(
+                    f"Prompt is {prompt_tokens} tokens; limit is {max_input_tokens}. "
+                    "Use a shorter prompt."
+                )
+
+            print(
+                f"Logit Lens request: {prompt_tokens} prompt tokens, top_k={top_k}.",
+                flush=True,
+            )
+            started = time.perf_counter()
+            with generation_lock:
+                results = model.logit_lens(
+                    prompt,
+                    top_k=top_k,
+                    assistant_prefix=assistant_prefix,
+                )
+            elapsed_ms = (time.perf_counter() - started) * 1000
+            print(f"Logit Lens request complete in {elapsed_ms:.1f} ms.", flush=True)
+            return jsonify({
+                "prompt_tokens": prompt_tokens,
+                "assistant_prefix": assistant_prefix,
+                "elapsed_ms": elapsed_ms,
+                "layers": results,
+            })
+        except ValueError as error:
+            return json_error(str(error))
+        except Exception as error:
+            print(f"Logit Lens request failed: {error}", flush=True)
+            return json_error("Logit Lens failed; check the server terminal.", 500)
+
+    def stream_chat_response(messages, summary, max_new_tokens, temperature, top_p):
+        """Run chat generation in a worker thread and stream NDJSON events."""
+        events = queue.Queue()
+
+        def worker():
+            with generation_lock:
+                try:
+                    def emit(payload):
+                        events.put(payload)
+
+                    result = model.chat_generate(
+                        messages,
                         max_new_tokens=max_new_tokens,
-                        temperature=float(temperature),
-                        top_p=float(top_p),
-                        assistant_prefix=assistant_prefix,
+                        temperature=temperature,
+                        top_p=top_p,
+                        max_context_tokens=chat_context_tokens,
+                        summary=summary,
+                        on_token=lambda delta, _token_id: emit({"type": "token", "text": delta}),
+                        on_compact=lambda info: emit({"type": "compact", **info}),
+                        on_start=lambda info: emit({"type": "start", **info}),
                     )
-                print(
-                    f"Request complete: {prompt_tokens} prompt tokens, "
-                    f"{generated_tokens} generated tokens, "
-                    f"{metrics['tokens_per_second']:.2f} generated tokens/s.",
-                    flush=True,
-                )
-                self.send_json(200, {
-                    "text": text,
-                    "prompt_tokens": prompt_tokens,
-                    "generated_tokens": generated_tokens,
-                    "assistant_prefix": assistant_prefix,
-                    "metrics": metrics,
-                    "tokens": token_details,
-                })
-            except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as error:
-                self.send_json(400, {"error": str(error)})
-            except Exception as error:
-                print(f"Generation request failed: {error}", flush=True)
-                self.send_json(500, {"error": "Model generation failed; check the server terminal."})
-
-        def handle_logit_lens(self):
-            """Validate a Logit Lens request and return layer-wise token guesses."""
-            try:
-                length = int(self.headers.get("Content-Length", "0"))
-                if length <= 0 or length > 1_000_000:
-                    raise ValueError("Request body must be between 1 byte and 1 MB.")
-                request = json.loads(self.rfile.read(length))
-                if not isinstance(request, dict):
-                    raise ValueError("The JSON body must be an object.")
-
-                prompt = request.get("prompt")
-                if not isinstance(prompt, str) or not prompt.strip():
-                    raise ValueError('Provide a non-empty string field named "prompt".')
-                top_k = request.get("top_k", 5)
-                if isinstance(top_k, bool) or not isinstance(top_k, int) or not 1 <= top_k <= 10:
-                    raise ValueError('"top_k" must be an integer from 1 to 10.')
-                assistant_prefix = self.read_assistant_prefix(request)
-
-                prompt_tokens = len(
-                    model.tokenizer.encode(
-                        format_prompt(prompt, mode, assistant_prefix),
-                        add_special_tokens=True,
-                    ).ids
-                )
-                if prompt_tokens > max_input_tokens:
-                    raise ValueError(
-                        f"Prompt is {prompt_tokens} tokens; limit is {max_input_tokens}. "
-                        "Use a shorter prompt."
+                    events.put({
+                        "type": "done",
+                        "text": result["text"],
+                        "prompt_tokens": result["prompt_tokens"],
+                        "generated_tokens": result["generated_tokens"],
+                        "kept_messages": result["kept_messages"],
+                        "summary": result["summary"],
+                        "summary_tokens": result["summary_tokens"],
+                        "compacted_messages": result["compacted_messages"],
+                        "metrics": result["metrics"],
+                        "max_context_tokens": chat_context_tokens,
+                        "context_tokens": (
+                            result["prompt_tokens"] + result["generated_tokens"]
+                        ),
+                    })
+                    print(
+                        f"Chat stream complete: {result['prompt_tokens']} prompt tokens, "
+                        f"{result['generated_tokens']} generated tokens, "
+                        f"{result['metrics']['tokens_per_second']:.2f} generated tokens/s.",
+                        flush=True,
                     )
+                except ValueError as error:
+                    events.put({"type": "error", "error": str(error)})
+                except Exception as error:
+                    print(f"Chat request failed: {error}", flush=True)
+                    events.put({
+                        "type": "error",
+                        "error": "Chat generation failed; check the server terminal.",
+                    })
+                finally:
+                    events.put(None)
 
-                print(
-                    f"Logit Lens request: {prompt_tokens} prompt tokens, top_k={top_k}.",
-                    flush=True,
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+
+        def stream():
+            while True:
+                event = events.get()
+                if event is None:
+                    break
+                yield json.dumps(event, ensure_ascii=False) + "\n"
+
+        return Response(
+            stream(),
+            mimetype="application/x-ndjson",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @app.post("/chat")
+    def chat():
+        """Validate a chat request and stream or return an Instruct reply."""
+        try:
+            if mode != "instruct":
+                raise ValueError(
+                    "Chat mode is only available when the server runs with --mode instruct."
                 )
-                started = time.perf_counter()
+            payload = json_body()
+            messages = validate_chat_messages(payload.get("messages"))
+            summary = payload.get("summary", "")
+            if not isinstance(summary, str):
+                raise ValueError('"summary" must be a string.')
+            max_new_tokens, temperature, top_p = read_sampling_options(payload, 256)
+            stream = payload.get("stream", True)
+            if not isinstance(stream, bool):
+                raise ValueError('"stream" must be a boolean.')
+
+            print(
+                f"Chat request: {len(messages)} messages, up to {max_new_tokens} new tokens"
+                f"{', with compacted summary' if summary.strip() else ''}.",
+                flush=True,
+            )
+            if not stream:
                 with generation_lock:
-                    results = model.logit_lens(
-                        prompt,
-                        top_k=top_k,
-                        assistant_prefix=assistant_prefix,
+                    result = model.chat_generate(
+                        messages,
+                        max_new_tokens=max_new_tokens,
+                        temperature=temperature,
+                        top_p=top_p,
+                        max_context_tokens=chat_context_tokens,
+                        summary=summary,
                     )
-                elapsed_ms = (time.perf_counter() - started) * 1000
-                print(f"Logit Lens request complete in {elapsed_ms:.1f} ms.", flush=True)
-                self.send_json(200, {
-                    "prompt_tokens": prompt_tokens,
-                    "assistant_prefix": assistant_prefix,
-                    "elapsed_ms": elapsed_ms,
-                    "layers": results,
-                })
-            except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as error:
-                self.send_json(400, {"error": str(error)})
-            except Exception as error:
-                print(f"Logit Lens request failed: {error}", flush=True)
-                self.send_json(500, {"error": "Logit Lens failed; check the server terminal."})
+                result["max_context_tokens"] = chat_context_tokens
+                result["context_tokens"] = (
+                    result["prompt_tokens"] + result["generated_tokens"]
+                )
+                print(
+                    f"Chat request complete: {result['prompt_tokens']} prompt tokens, "
+                    f"{result['generated_tokens']} generated tokens, "
+                    f"{result['metrics']['tokens_per_second']:.2f} generated tokens/s.",
+                    flush=True,
+                )
+                return jsonify(result)
+            return stream_chat_response(
+                messages,
+                summary,
+                max_new_tokens,
+                temperature,
+                top_p,
+            )
+        except ValueError as error:
+            return json_error(str(error))
+        except Exception as error:
+            print(f"Chat request failed: {error}", flush=True)
+            return json_error("Chat generation failed; check the server terminal.", 500)
 
-    return RequestHandler
+    @app.post("/chat/reset")
+    def chat_reset():
+        """Forget the cached chat prefix after the browser clears the conversation."""
+        try:
+            if mode != "instruct":
+                raise ValueError(
+                    "Chat mode is only available when the server runs with --mode instruct."
+                )
+            with generation_lock:
+                clear_cache = getattr(model, "clear_chat_cache", None)
+                if callable(clear_cache):
+                    clear_cache()
+            return jsonify({"status": "ok"})
+        except ValueError as error:
+            return json_error(str(error))
+        except Exception as error:
+            print(f"Chat reset failed: {error}", flush=True)
+            return json_error("Could not reset the chat cache.", 500)
+
+    @app.after_request
+    def add_privacy_headers(response):
+        """Keep the browser UI self-contained and avoid leaking referrers."""
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data:; font-src 'self'; connect-src 'self'; "
+            "object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+        )
+        return response
+
+    @app.errorhandler(404)
+    def not_found(_error):
+        return json_error(
+            "Not found. Try GET /, GET /health, GET /architecture, POST /generate, "
+            "POST /chat, or POST /chat/reset.",
+            404,
+        )
+
+    @app.errorhandler(405)
+    def method_not_allowed(_error):
+        return json_error("Method not allowed for this endpoint.", 405)
+
+    @app.errorhandler(413)
+    def too_large(_error):
+        return json_error("Request body must be at most 1 MB.", 413)
+
+    return app
 
 
 def main():
-    """Parse command-line options, load Qwen, and start the local HTTP server."""
+    """Parse command-line options, load Qwen, and start the local Flask server."""
     parser = argparse.ArgumentParser(description="Serve Qwen2 locally using NumPy.")
     parser.add_argument(
         "--mode",
@@ -237,6 +431,16 @@ def main():
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--max-input-tokens", type=int, default=4096)
     parser.add_argument(
+        "--chat-context-tokens",
+        type=int,
+        default=DEFAULT_CHAT_CONTEXT_TOKENS,
+        help=(
+            "Token budget for an Instruct chat turn, including history and the reply "
+            f"(default: {DEFAULT_CHAT_CONTEXT_TOKENS}). 8192 keeps decode near 10 tokens/s "
+            "on an Apple M2; 16384 stays above 5 tokens/s. Larger values get slower."
+        ),
+    )
+    parser.add_argument(
         "--trace-shapes",
         action="store_true",
         help="Print matrix/vector dimensions for operations in the first prompt pass.",
@@ -246,15 +450,22 @@ def main():
         parser.error("--port must be from 1 to 65535")
     if args.max_input_tokens < 1:
         parser.error("--max-input-tokens must be positive")
+    if args.chat_context_tokens < 2:
+        parser.error("--chat-context-tokens must be at least 2")
 
     model_dir = args.model_dir if args.model_dir is not None else model_dir_for(args.mode)
     model = Qwen2Numpy(model_dir, mode=args.mode, trace_shapes=args.trace_shapes)
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(model, args.max_input_tokens))
+    app = create_app(model, args.max_input_tokens, args.chat_context_tokens)
     print(f"Listening at http://{args.host}:{args.port}", flush=True)
     print("Press Ctrl+C to stop.", flush=True)
+    logging.getLogger("werkzeug").setLevel(logging.ERROR)
     try:
-        server.serve_forever()
+        app.run(
+            host=args.host,
+            port=args.port,
+            threaded=True,
+            debug=False,
+            use_reloader=False,
+        )
     except KeyboardInterrupt:
         print("\nStopping server.", flush=True)
-    finally:
-        server.server_close()

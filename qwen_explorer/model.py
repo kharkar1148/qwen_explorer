@@ -16,7 +16,7 @@ import numpy as np
 from safetensors import safe_open
 from tokenizers import Tokenizer
 
-from .profiles import format_prompt, get_profile
+from .profiles import format_chat, format_prompt, get_profile, validate_chat_messages
 
 
 class Qwen2Numpy:
@@ -97,6 +97,18 @@ class Qwen2Numpy:
         self.rope_inv_freq = 1.0 / (
             self.rope_theta ** (np.arange(half, dtype=np.float32) / half)
         )
+
+        # Chat stops on the model's end token and Qwen's end-of-turn marker.
+        self.chat_stop_token_ids = set()
+        if self.eos_token_id is not None:
+            self.chat_stop_token_ids.add(int(self.eos_token_id))
+        for marker in ("<|im_end|>", "<|endoftext|>"):
+            marker_id = self.tokenizer.token_to_id(marker)
+            if marker_id is not None:
+                self.chat_stop_token_ids.add(int(marker_id))
+        # Cache for the previous chat turn: (token IDs processed, KV tensors).
+        # Reusing its shared prefix avoids re-processing the whole conversation.
+        self._chat_cache = None
 
     def _load_weights(self, weights_path):
         """Read tensors one at a time and convert bfloat16 values to float32."""
@@ -457,3 +469,305 @@ class Qwen2Numpy:
             metrics,
             token_details,
         )
+
+    def clear_chat_cache(self):
+        """Forget the cached chat prefix, for example when the user clears the chat."""
+        self._chat_cache = None
+
+    def _count_text_tokens(self, text):
+        """Count tokens in plain text without adding special tokens."""
+        return len(self.tokenizer.encode(text, add_special_tokens=False).ids)
+
+    def _matching_cache_prefix(self, input_ids):
+        """Return the reusable prefix length and sliced KV cache for input_ids."""
+        cached_ids, cached_kv = self._chat_cache if self._chat_cache else ([], None)
+        if cached_kv is None:
+            return 0, None
+        common = 0
+        limit = min(len(cached_ids), len(input_ids))
+        while common < limit and cached_ids[common] == input_ids[common]:
+            common += 1
+        if common == len(input_ids):
+            # Keep at least one token to run so fresh next-token scores are produced.
+            common -= 1
+        if common <= 0:
+            return 0, None
+        return common, [(key[:common], value[:common]) for key, value in cached_kv]
+
+    def _summarize_older_turns(self, older_messages, existing_summary, summary_max_tokens):
+        """Summarize older turns plus any prior summary, reusing the cached prefix."""
+        instruction = (
+            "Summarize the conversation so far in under 100 words. Keep key facts, "
+            "names, decisions, and open questions. Write only the summary."
+        )
+        summary_request = list(older_messages) + [{"role": "user", "content": instruction}]
+        prompt = format_chat(summary_request, self.mode, summary=existing_summary)
+        input_ids = self.tokenizer.encode(prompt, add_special_tokens=True).ids
+        common, past = self._matching_cache_prefix(input_ids)
+        started = time.perf_counter()
+        logits, cache = self.forward(input_ids[common:], past_key_values=past)
+        summary_ids = []
+        for token_index in range(summary_max_tokens):
+            next_id = int(np.argmax(logits))
+            if next_id in self.chat_stop_token_ids:
+                break
+            summary_ids.append(next_id)
+            if token_index + 1 < summary_max_tokens:
+                logits, cache = self.forward([next_id], past_key_values=cache)
+        summary = self.tokenizer.decode(summary_ids, skip_special_tokens=True).strip()
+        elapsed = time.perf_counter() - started
+        print(
+            f"Chat compaction: summarized {len(older_messages)} messages into "
+            f"{len(summary_ids)} tokens in {elapsed:.2f}s "
+            f"({common} prompt tokens reused).",
+            flush=True,
+        )
+        return summary
+
+    def _compact_chat(self, messages, summary, max_context_tokens, max_new_tokens, on_compact):
+        """Compact older turns into summary when the prompt plus reply exceed the budget."""
+        cleaned = validate_chat_messages(messages)
+        if not isinstance(summary, str):
+            raise ValueError("summary must be a string.")
+        summary = summary.strip()
+        if max_new_tokens < 1:
+            raise ValueError("max_new_tokens must be positive.")
+        if max_new_tokens >= max_context_tokens:
+            raise ValueError(
+                f"max_new_tokens ({max_new_tokens}) must be smaller than the "
+                f"{max_context_tokens}-token chat context."
+            )
+        count_tokens = lambda text: len(
+            self.tokenizer.encode(text, add_special_tokens=True).ids
+        )
+        prompt_text = format_chat(cleaned, self.mode, summary=summary)
+        input_ids = self.tokenizer.encode(prompt_text, add_special_tokens=True).ids
+        prompt_tokens = len(input_ids)
+        if prompt_tokens + max_new_tokens <= max_context_tokens:
+            return cleaned, summary, prompt_tokens, 0, prompt_text, input_ids, 0.0
+
+        available = max_context_tokens - max_new_tokens
+        summary_budget = min(192, max(16, available // 4), max(1, available // 2))
+        headroom = min(1024, max(32, max_context_tokens // 8))
+        # Keep only a modest slice of recent turns verbatim so rebuilding the
+        # compacted prompt does not require an expensive huge prefill pass.
+        keep_budget = max(256, max_context_tokens // 8)
+        target = min(available - summary_budget - headroom, keep_budget)
+        compacted_total = 0
+        compaction_started = time.perf_counter()
+
+        while prompt_tokens + max_new_tokens > max_context_tokens:
+            if len(cleaned) == 1:
+                # No older turns left. If an inherited summary is what pushes
+                # the latest message over the limit, drop it as a last resort.
+                if summary:
+                    without_summary = format_chat(cleaned, self.mode, summary="")
+                    without_ids = self.tokenizer.encode(
+                        without_summary, add_special_tokens=True
+                    ).ids
+                    if len(without_ids) + max_new_tokens <= max_context_tokens:
+                        summary = ""
+                        prompt_text = without_summary
+                        input_ids = without_ids
+                        prompt_tokens = len(without_ids)
+                        if on_compact is not None:
+                            on_compact({
+                                "summary": "",
+                                "summary_tokens": 0,
+                                "compacted_messages": 0,
+                            })
+                        break
+                raise ValueError(
+                    f"The latest message is {prompt_tokens} tokens; with a "
+                    f"{max_new_tokens}-token reply it exceeds the {max_context_tokens}-token "
+                    "chat context. Shorten the message, lower max_new_tokens, or start the "
+                    "server with a larger --chat-context-tokens value."
+                )
+
+            older = []
+            remaining = list(cleaned)
+            # Fold the oldest complete turns into the summary until the recent
+            # suffix fits the small keep budget (or only the latest user remains).
+            while len(remaining) > 1:
+                older.extend(remaining[:2])
+                remaining = remaining[2:]
+                candidate_prompt = format_chat(remaining, self.mode, summary="")
+                if count_tokens(candidate_prompt) <= target:
+                    break
+            new_summary = self._summarize_older_turns(older, summary, summary_budget)
+            if not new_summary:
+                new_summary = summary
+            summary = new_summary
+            cleaned = remaining
+            compacted_total += len(older)
+            prompt_text = format_chat(cleaned, self.mode, summary=summary)
+            input_ids = self.tokenizer.encode(prompt_text, add_special_tokens=True).ids
+            prompt_tokens = len(input_ids)
+            summary_tokens = self._count_text_tokens(summary)
+            print(
+                f"Chat compaction: folded {len(older)} messages into summary; "
+                f"{prompt_tokens} prompt tokens now ({summary_tokens} summary tokens).",
+                flush=True,
+            )
+            if on_compact is not None:
+                on_compact({
+                    "summary": summary,
+                    "summary_tokens": summary_tokens,
+                    "compacted_messages": len(older),
+                })
+        compaction_seconds = time.perf_counter() - compaction_started
+        return (
+            cleaned,
+            summary,
+            prompt_tokens,
+            compacted_total,
+            prompt_text,
+            input_ids,
+            compaction_seconds,
+        )
+
+    def chat_generate(self, messages, max_new_tokens=256, temperature=0.7, top_p=0.9,
+                      max_context_tokens=8192, summary="", on_token=None,
+                      on_compact=None, on_start=None):
+        """Generate one Instruct chat reply, optionally streaming text deltas.
+
+        messages is the alternating user/assistant history ending with the new
+        user message. summary carries compacted context from earlier turns. When
+        history plus the reply exceeds max_context_tokens, older turns are
+        compacted into a bounded model-written summary before answering. The
+        key/value cache from the previous turn is reused for the longest
+        matching token prefix, so follow-up messages normally process only the
+        new turn.
+        on_token receives (text_delta, token_id) as each token is decoded.
+        on_compact receives summary metadata when compaction happens.
+        on_start receives prompt/context metadata right before reply decoding.
+        """
+        if self.mode != "instruct":
+            raise ValueError("Chat mode is only supported with --mode instruct.")
+        generation_started = time.perf_counter()
+        print("\nChat request: preparing the conversation ...", flush=True)
+        (
+            kept_messages,
+            summary,
+            prompt_tokens,
+            compacted_messages,
+            formatted,
+            input_ids,
+            compaction_seconds,
+        ) = self._compact_chat(
+            messages,
+            summary,
+            max_context_tokens,
+            max_new_tokens,
+            on_compact,
+        )
+        summary_tokens = self._count_text_tokens(summary)
+
+        # Reuse the previous chat cache only when the prompt prefix is unchanged;
+        # a compacted prompt has a new summary and is rebuilt from scratch.
+        if compacted_messages:
+            common, past = 0, None
+        else:
+            common, past = self._matching_cache_prefix(input_ids)
+        new_ids = input_ids[common:]
+        print(
+            f"Chat: {prompt_tokens} prompt tokens ({common} reused from cache, "
+            f"{len(new_ids)} new).",
+            flush=True,
+        )
+
+        prompt_processing_started = time.perf_counter()
+        logits, cache = self.forward(new_ids, past_key_values=past)
+        prompt_processing_seconds = time.perf_counter() - prompt_processing_started
+        cached_ids = list(input_ids)
+        if on_start is not None:
+            on_start({
+                "prompt_tokens": prompt_tokens,
+                "max_new_tokens": max_new_tokens,
+                "max_context_tokens": max_context_tokens,
+                "summary": summary,
+                "summary_tokens": summary_tokens,
+                "compacted_messages": compacted_messages,
+                "cached_prompt_tokens": common,
+            })
+
+        decoding_started = time.perf_counter()
+        random_generator = np.random.default_rng()
+        output_ids = []
+        first_token_time = None
+        visible_text = ""
+        for token_index in range(max_new_tokens):
+            next_id = self._choose_token(logits, temperature, top_p, random_generator)
+            if next_id in self.chat_stop_token_ids:
+                print("Chat: model produced an end-of-turn token.", flush=True)
+                break
+            if first_token_time is None:
+                first_token_time = time.perf_counter()
+            output_ids.append(next_id)
+            if on_token is not None:
+                # Decode cumulatively so multi-byte characters are never split.
+                new_visible = self.tokenizer.decode(output_ids, skip_special_tokens=True)
+                if len(new_visible) > len(visible_text):
+                    on_token(new_visible[len(visible_text):], next_id)
+                visible_text = new_visible
+            if token_index + 1 < max_new_tokens:
+                logits, cache = self.forward([next_id], past_key_values=cache)
+                cached_ids.append(next_id)
+            if len(output_ids) % 10 == 0:
+                elapsed = time.perf_counter() - decoding_started
+                print(
+                    f"Chat progress: {len(output_ids)} tokens; "
+                    f"{len(output_ids) / elapsed:.2f} tokens/s so far.",
+                    flush=True,
+                )
+
+        # Keep the prompt plus every generated token that was fed into the cache.
+        self._chat_cache = (cached_ids, cache)
+        finished = time.perf_counter()
+        decode_seconds = finished - decoding_started
+        total_seconds = finished - generation_started
+        generated_tokens = len(output_ids)
+        metrics = {
+            "time_to_first_token_ms": (
+                (first_token_time - generation_started) * 1000
+                if first_token_time is not None
+                else None
+            ),
+            "prompt_processing_ms": prompt_processing_seconds * 1000,
+            "prompt_tokens_per_second": (
+                len(new_ids) / prompt_processing_seconds
+                if prompt_processing_seconds > 0
+                else 0.0
+            ),
+            "cached_prompt_tokens": common,
+            "compaction_ms": compaction_seconds * 1000,
+            "tokens_per_second": (
+                generated_tokens / decode_seconds if decode_seconds > 0 else 0.0
+            ),
+            "decode_ms": decode_seconds * 1000,
+            "total_ms": total_seconds * 1000,
+        }
+        text = self.tokenizer.decode(output_ids, skip_special_tokens=True)
+        print(
+            f"Chat complete: {prompt_tokens} prompt tokens, {generated_tokens} reply tokens, "
+            f"{metrics['tokens_per_second']:.2f} tokens/s.",
+            flush=True,
+        )
+        token_details = [
+            {
+                "token_id": int(token_id),
+                "text": self.tokenizer.decode([int(token_id)], skip_special_tokens=False),
+            }
+            for token_id in output_ids
+        ]
+        return {
+            "text": text,
+            "prompt_tokens": prompt_tokens,
+            "generated_tokens": generated_tokens,
+            "kept_messages": kept_messages,
+            "summary": summary,
+            "summary_tokens": summary_tokens,
+            "compacted_messages": compacted_messages,
+            "metrics": metrics,
+            "tokens": token_details,
+        }

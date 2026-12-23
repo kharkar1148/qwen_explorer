@@ -409,6 +409,15 @@ class ServerSmokeTests(unittest.TestCase):
         self.assertEqual(payload["tokens"], [{"token_id": 9, "text": " hello"}])
         self.assertIn("tokens_per_second", payload["metrics"])
 
+    def test_api_rejects_json_sent_with_non_json_content_type(self):
+        response = self.client.post(
+            "/generate",
+            data='{"prompt":"test","max_new_tokens":1}',
+            content_type="text/plain",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("application/json", response.get_json()["error"])
+
     def test_architecture_endpoint_returns_stage_graph(self):
         response = self.client.get("/architecture?tokens=5")
         self.assertEqual(response.status_code, 200)

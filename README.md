@@ -4,6 +4,8 @@ A small, readable local inference server for **Qwen2.5 0.5B Base and Instruct**,
 
 The goal is learning: every matrix operation and generation step is implemented in readable Python.
 
+> **Local demo only:** the server has no authentication or rate limiting and uses Flask's built-in development server. Keep it bound to localhost; do not expose it directly to an untrusted network or use it as a production service.
+
 ## Features
 
 - **Two model modes** sharing the same pure-NumPy Qwen2 implementation: **Base** for text continuation and **Instruct** for chat-formatted answers.
@@ -46,7 +48,7 @@ With Docker Compose:
 docker compose build
 docker compose run --rm qwen-explorer qwen-download-model
 
-# Start the Base model at http://127.0.0.1:8000/.
+# Start the Base model, published on localhost at http://127.0.0.1:8000/.
 docker compose up
 
 # Or start the Instruct model, optionally on another host port.
@@ -63,14 +65,14 @@ docker build -t qwen-model-explorer .
 docker run --rm -v qwen-models:/app/qwen qwen-model-explorer qwen-download-model
 
 # Start Base or Instruct.
-docker run --rm -p 8000:8000 -v qwen-models:/app/qwen qwen-model-explorer
-docker run --rm -p 8000:8000 -e QWEN_MODE=instruct -v qwen-models:/app/qwen qwen-model-explorer
+docker run --rm -p 127.0.0.1:8000:8000 -v qwen-models:/app/qwen qwen-model-explorer
+docker run --rm -p 127.0.0.1:8000:8000 -e QWEN_MODE=instruct -v qwen-models:/app/qwen qwen-model-explorer
 ```
 
 To reuse models you already downloaded manually into `./qwen`, bind-mount that folder instead:
 
 ```bash
-docker run --rm -p 8000:8000 -v "$PWD/qwen:/app/qwen" qwen-model-explorer
+docker run --rm -p 127.0.0.1:8000:8000 -v "$PWD/qwen:/app/qwen" qwen-model-explorer
 ```
 
 Other CLI commands are available through the same image, for example:
@@ -106,6 +108,8 @@ If the model files already exist in `qwen/base/` or `qwen/instruct/`, the downlo
 ## Model download
 
 The repository does not commit model weights. The bundled `qwen-download-model` command downloads only the three runtime files for each pinned Hugging Face model:
+
+The Qwen model weights and tokenizer are separate third-party materials, not covered by this repository's MIT license. The upstream Qwen2.5 Base and Instruct model repositories identify their materials as Apache-2.0. Review the [Base model card](https://huggingface.co/Qwen/Qwen2.5-0.5B), [Instruct model card](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct), and their [Apache-2.0 license](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/blob/main/LICENSE) for applicable terms. This repository downloads the files at runtime rather than redistributing them; if you redistribute those files, include the required license and upstream notices. “Qwen” is used to identify the compatible upstream models; this project is not an official Qwen/Alibaba Cloud project.
 
 | Mode | Hugging Face model | Pinned revision |
 | --- | --- | --- |

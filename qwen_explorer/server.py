@@ -41,8 +41,10 @@ def create_app(model, max_input_tokens, chat_context_tokens=DEFAULT_CHAT_CONTEXT
         return jsonify({"error": message}), status
 
     def json_body():
-        """Read a JSON object request body, accepting any content type."""
-        payload = request.get_json(force=True, silent=True)
+        """Read a JSON object request body with an explicit JSON content type."""
+        if not request.is_json:
+            raise ValueError('Content-Type must be "application/json".')
+        payload = request.get_json(silent=True)
         if not isinstance(payload, dict):
             raise ValueError("The JSON body must be an object.")
         return payload

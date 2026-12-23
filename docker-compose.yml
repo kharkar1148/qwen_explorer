@@ -5,7 +5,7 @@ services:
     environment:
       QWEN_MODE: ${QWEN_MODE:-base}
     ports:
-      - "${QWEN_HTTP_PORT:-8000}:8000"
+      - "127.0.0.1:${QWEN_HTTP_PORT:-8000}:8000"
     volumes:
       - qwen-models:/app/qwen
     restart: unless-stopped

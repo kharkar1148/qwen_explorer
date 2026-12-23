@@ -8,12 +8,13 @@ The goal is learning: every matrix operation and generation step is implemented 
 
 - **Two model modes** sharing the same pure-NumPy Qwen2 implementation: **Base** for text continuation and **Instruct** for chat-formatted answers.
 - **Pure-NumPy inference** including attention, RMSNorm, RoPE, and KV caching.
-- **Interactive browser UI** with separate tabs:
-  - **Layer tracing** — a Logit Lens view with a layer slider, play/pause, final greedy prediction, probability bars, and a heatmap.
-  - **Next tokens** — generate up to 5–20 new tokens after the prompt in steps of 5, greedily, and inspect the continuation and individual tokens.
-  - **Custom layers** — toggle individual transformer layers on or off (all on by default) and generate 10–20 next tokens using only the selected layers.
+- **Interactive browser UI** grouped by use case:
   - **Chat** (Instruct mode only) — a multi-turn chat with streamed replies, per-turn context-budget meters, automatic compaction of older turns into a summary, and per-reply speed metrics.
-  - **Architecture** — an interactive, layer-by-layer walkthrough of every math operation applied to the input token vectors, with clickable explanations and live shapes for a chosen sequence length.
+  - **Experiments** — hands-on ways to probe and steer model behavior:
+    - **Layer tracing** — a Logit Lens view with a layer slider, play/pause, final greedy prediction, probability bars, and a heatmap. Best with the Base model; the Instruct model works with an assistant prefix.
+    - **Next tokens** — generate up to 5–20 new tokens after the prompt in steps of 5, greedily, and inspect the continuation and individual tokens. Best with the Base model; the Instruct model also works for short replies.
+    - **Custom layers** — toggle individual transformer layers on or off (all on by default) and generate 10–20 next tokens using only the selected layers. Best with the Instruct model for probing chat behavior; also works with the Base model.
+  - **Theory** — **Architecture**, an interactive layer-by-layer walkthrough of every math operation applied to the input token vectors, with clickable explanations and live shapes for a chosen sequence length.
 - **Flask server** serving a Jinja HTML template plus separate static CSS/JS assets, with `/generate`, `/logit-lens`, `/chat`, `/chat/reset`, and `/architecture` API endpoints, generation timings, and token details.
 - **CLI Logit Lens** for inspecting a prompt directly from the terminal.
 - **Optional shape tracing** for seeing matrix multiplication dimensions during the forward pass.

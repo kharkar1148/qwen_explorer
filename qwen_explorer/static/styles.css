@@ -37,8 +37,13 @@
       border-radius: 999px; font-size: 0.8rem; font-weight: 600; white-space: nowrap; }
     .runtime-pill::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--accent);
       box-shadow: 0 0 0 4px rgba(126, 232, 204, 0.12); }
-    .tabbar { display: inline-flex; gap: 4px; margin: 0 0 20px; padding: 4px; background: #0d1824;
-      border: 1px solid var(--border); border-radius: 13px; }
+    .tabbar { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 16px 18px;
+      margin: 0 0 20px; }
+    .tab-group { display: flex; flex-direction: column; gap: 7px; min-width: 0; }
+    .tab-group-label { padding-left: 5px; color: var(--muted); font-size: 0.67rem;
+      font-weight: 750; letter-spacing: 0.11em; text-transform: uppercase; }
+    .tab-group-buttons { display: inline-flex; flex-wrap: wrap; gap: 4px; padding: 4px;
+      background: #0d1824; border: 1px solid var(--border); border-radius: 13px; }
     .tab-button { min-height: 40px; padding: 0 18px; color: var(--muted); background: transparent;
       border: 1px solid transparent; border-radius: 9px; font-size: 0.92rem; font-weight: 650; }
     .tab-button:hover { color: var(--text); background: rgba(255, 255, 255, 0.04); }
@@ -206,6 +211,15 @@
       border: 1px solid var(--border); border-radius: 10px;
       font: 0.94rem/1.65 ui-monospace, SFMono-Regular, Menlo, monospace; }
     #generation-summary, #layers-generation-summary { margin-top: 12px; font-size: 0.85rem; }
+    .experiment-intro { margin: 0 0 18px; padding-bottom: 14px; border-bottom: 1px solid var(--border); }
+    .experiment-intro-head { display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+      margin-bottom: 6px; }
+    .experiment-intro-head h2 { margin: 0; font-size: 1rem; letter-spacing: -0.01em; }
+    .experiment-intro p { margin: 0; color: var(--muted); font-size: 0.9rem; line-height: 1.55; }
+    .experiment-fit { padding: 4px 9px; border-radius: 999px; font-size: 0.7rem; font-weight: 700;
+      letter-spacing: 0.02em; white-space: nowrap; }
+    .experiment-fit.base { color: #9bdcc8; background: #123331; border: 1px solid #285a51; }
+    .experiment-fit.instruct { color: #ffd79a; background: #2b2415; border: 1px solid #5d4a26; }
     .layers-controls { grid-template-columns: 112px max-content; }
     .layers-controls .primary-button { width: auto; padding: 0 18px; }
     .layer-picker { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--border); }
@@ -330,7 +344,9 @@
       main { width: min(100% - 28px, 1060px); padding: 28px 0 48px; }
       .hero { margin-bottom: 24px; gap: 14px; }
       .panel { padding: 18px; }
-      .tabbar { display: flex; flex-wrap: wrap; width: 100%; }
+      .tabbar { display: flex; flex-wrap: wrap; width: 100%; gap: 12px; }
+      .tab-group { flex: 1 1 100%; }
+      .tab-group-buttons { display: flex; width: 100%; }
       .tab-button { flex: 1 1 auto; padding: 0 10px; }
       .controls, .layers-controls { grid-template-columns: minmax(0, 1fr); gap: 14px; }
       .controls .primary-button, .layers-controls .primary-button {

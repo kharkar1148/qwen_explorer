@@ -12,20 +12,42 @@
       <div>
         <p class="eyebrow">Local inference playground</p>
         <h1>Qwen Model Explorer</h1>
-        <p class="subtitle">Explore the model's layer-by-layer guesses, generate a short continuation, or chat with the Instruct model.</p>
+        <p class="subtitle">Chat with the Instruct model, run hands-on experiments on its predictions and layers, or study how its architecture works.</p>
       </div>
       <span class="runtime-pill">{{ mode_label }} · Local · NumPy</span>
     </header>
-    <div class="tabbar" role="tablist" aria-label="Choose a view">
-      <button id="tab-chat" class="tab-button instruct-only" type="button" role="tab" aria-controls="chat-panel" aria-selected="true" hidden>Chat</button>
-      <button id="tab-arch" class="tab-button" type="button" role="tab" aria-controls="arch-panel" aria-selected="false">Architecture</button>
-      <button id="tab-lens" class="tab-button" type="button" role="tab" aria-controls="lens-panel" aria-selected="false">Layer tracing</button>
-      <button id="tab-generate" class="tab-button" type="button" role="tab" aria-controls="generate-panel" aria-selected="false">Next tokens</button>
-      <button id="tab-layers" class="tab-button" type="button" role="tab" aria-controls="layers-panel" aria-selected="false">Custom layers</button>
-    </div>
+    <nav class="tabbar" aria-label="Choose a view">
+      <div class="tab-group instruct-only" hidden>
+        <span class="tab-group-label">Chat</span>
+        <div class="tab-group-buttons" role="tablist" aria-label="Chat">
+          <button id="tab-chat" class="tab-button" type="button" role="tab" aria-controls="chat-panel" aria-selected="true">Chat</button>
+        </div>
+      </div>
+      <div class="tab-group">
+        <span class="tab-group-label">Experiments</span>
+        <div class="tab-group-buttons" role="tablist" aria-label="Experiments">
+          <button id="tab-generate" class="tab-button" type="button" role="tab" aria-controls="generate-panel" aria-selected="false">Next tokens</button>
+          <button id="tab-lens" class="tab-button" type="button" role="tab" aria-controls="lens-panel" aria-selected="false">Layer tracing</button>
+          <button id="tab-layers" class="tab-button" type="button" role="tab" aria-controls="layers-panel" aria-selected="false">Custom layers</button>
+        </div>
+      </div>
+      <div class="tab-group">
+        <span class="tab-group-label">Theory</span>
+        <div class="tab-group-buttons" role="tablist" aria-label="Theory">
+          <button id="tab-arch" class="tab-button" type="button" role="tab" aria-controls="arch-panel" aria-selected="false">Architecture</button>
+        </div>
+      </div>
+    </nav>
 
     <section id="lens-panel" class="tab-panel" role="tabpanel" aria-labelledby="tab-lens">
       <section class="panel">
+        <div class="experiment-intro">
+          <div class="experiment-intro-head">
+            <h2>Layer tracing</h2>
+            <span class="experiment-fit base">Best with Base model</span>
+          </div>
+          <p>Watch next-token guesses change layer by layer. Best with the Base model; in the Instruct model, use an assistant prefix to trace a reply.</p>
+        </div>
         <form id="lens-form">
           <label for="lens-prompt">Prompt to trace</label>
           <textarea id="lens-prompt" required>The sun rises in the</textarea>
@@ -86,6 +108,13 @@
 
     <section id="generate-panel" class="tab-panel" role="tabpanel" aria-labelledby="tab-generate" hidden>
       <section class="panel">
+        <div class="experiment-intro">
+          <div class="experiment-intro-head">
+            <h2>Next tokens</h2>
+            <span class="experiment-fit base">Best with Base model</span>
+          </div>
+          <p>Continue a prompt and inspect each greedily chosen token. Best with the Base model for natural continuations; the Instruct model also works for short replies.</p>
+        </div>
         <form id="generate-form">
           <label for="generate-prompt">Prompt to continue</label>
           <textarea id="generate-prompt" required>The sun rises in the</textarea>
@@ -124,6 +153,13 @@
 
     <section id="layers-panel" class="tab-panel" role="tabpanel" aria-labelledby="tab-layers" hidden>
       <section class="panel">
+        <div class="experiment-intro">
+          <div class="experiment-intro-head">
+            <h2>Custom layers</h2>
+            <span class="experiment-fit instruct">Best with Instruct model</span>
+          </div>
+          <p>Switch individual layers off to see how predictions change when parts of the network are bypassed. Best with the Instruct model for probing chat behavior; also works with the Base model.</p>
+        </div>
         <form id="layers-form">
           <label for="layers-prompt">Prompt to continue</label>
           <textarea id="layers-prompt" required>The sun rises in the</textarea>

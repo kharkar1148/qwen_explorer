@@ -23,7 +23,8 @@ The goal is learning: every matrix operation and generation step is implemented 
 ## Requirements
 
 - macOS or Linux (developed on macOS; WSL should also work).
-- [pyenv](https://github.com/pyenv/pyenv), [Poetry](https://python-poetry.org/docs/#installation), and Git.
+- [Docker](https://docs.docker.com/get-docker/) (optional; only if you want to run with Docker instead of manually).
+- For manual runs: [pyenv](https://github.com/pyenv/pyenv), [Poetry](https://python-poetry.org/docs/#installation), and Git.
 - Python **3.13.2** (also set in `.python-version`).
 - About **2 GB of free disk space** for both model modes, and **2–3 GB of RAM** per running server.
 - An internet connection for the initial model downloads.
@@ -32,12 +33,55 @@ This project runs on the CPU with NumPy; it does not use CUDA or MPS acceleratio
 
 ## Quick start
 
-Clone the repository and run these commands from its root:
+Clone the repository and run commands from its root. You can use **Docker** or run it **manually** with Poetry; both serve the same app and API.
+
+### Run with Docker
+
+The image contains the code and dependencies, not the model weights. Models are stored in a Docker volume (`qwen-models`) or mounted from `./qwen`.
+
+With Docker Compose:
 
 ```bash
-git clone <repository-url> qwen-model-explorer
-cd qwen-model-explorer
+# Build the image and download + verify both models into the qwen-models volume (about 1.9 GB).
+docker compose build
+docker compose run --rm qwen-explorer qwen-download-model
 
+# Start the Base model at http://127.0.0.1:8000/.
+docker compose up
+
+# Or start the Instruct model, optionally on another host port.
+QWEN_MODE=instruct docker compose up
+QWEN_MODE=instruct QWEN_HTTP_PORT=8001 docker compose up
+```
+
+Without Compose:
+
+```bash
+docker build -t qwen-model-explorer .
+
+# Download models into a named volume (one time).
+docker run --rm -v qwen-models:/app/qwen qwen-model-explorer qwen-download-model
+
+# Start Base or Instruct.
+docker run --rm -p 8000:8000 -v qwen-models:/app/qwen qwen-model-explorer
+docker run --rm -p 8000:8000 -e QWEN_MODE=instruct -v qwen-models:/app/qwen qwen-model-explorer
+```
+
+To reuse models you already downloaded manually into `./qwen`, bind-mount that folder instead:
+
+```bash
+docker run --rm -p 8000:8000 -v "$PWD/qwen:/app/qwen" qwen-model-explorer
+```
+
+Other CLI commands are available through the same image, for example:
+
+```bash
+docker compose run --rm qwen-explorer qwen-logit-lens --prompt "The sun rises in the"
+```
+
+### Run manually with Poetry
+
+```bash
 # Select Python 3.13.2 and create the Poetry environment.
 pyenv install -s 3.13.2
 pyenv local 3.13.2
@@ -352,6 +396,10 @@ The implementation loads the original bfloat16 weights and converts them to floa
 │       └── styles.css             # Browser UI styles
 ├── tests/
 │   └── test_smoke.py              # Model-free API and UI smoke tests
+├── Dockerfile                     # Python 3.13.2 image for the app and CLIs
+├── docker-compose.yml             # Optional Compose service with model volume
+├── docker-entrypoint.sh           # Default server command and CLI pass-through
+├── .dockerignore                  # Keeps model weights out of the build context
 ├── .github/workflows/ci.yml       # Syntax, metadata, and smoke tests
 ├── .python-version                # Python 3.13.2
 ├── pyproject.toml                 # Poetry package metadata and CLI commands
@@ -368,6 +416,9 @@ The implementation loads the original bfloat16 weights and converts them to floa
 | `poetry run qwen-explorer --mode instruct` | Start the local server with the Instruct model |
 | `poetry run qwen-logit-lens --mode instruct --prompt "..."` | Run the terminal Logit Lens with Instruct formatting |
 | `poetry run python -m qwen_explorer --mode instruct` | Alternative way to start the server |
+| `docker compose up` | Start the Base model server from the Docker image |
+| `QWEN_MODE=instruct docker compose up` | Start the Instruct model server from the Docker image |
+| `docker compose run --rm qwen-explorer qwen-download-model` | Download and verify models into the Docker volume |
 
 ## Development and testing
 

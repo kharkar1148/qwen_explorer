@@ -1,0 +1,33 @@
+# Downloaded model weights are mounted at runtime, never baked into the image.
+qwen/
+
+# Version control and local tooling.
+.git/
+.gitignore
+.github/
+.vscode/
+.idea/
+.env
+.env.*
+!.env.example
+
+# Python caches and local environments.
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+build/
+dist/
+
+# Editor and OS files.
+.DS_Store
+Thumbs.db
+
+# Not needed in the image build context.
+tests/
+docker-compose.yml
+compose.yaml

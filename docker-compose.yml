@@ -1,0 +1,14 @@
+services:
+  qwen-explorer:
+    build: .
+    image: qwen-model-explorer:latest
+    environment:
+      QWEN_MODE: ${QWEN_MODE:-base}
+    ports:
+      - "${QWEN_HTTP_PORT:-8000}:8000"
+    volumes:
+      - qwen-models:/app/qwen
+    restart: unless-stopped
+
+volumes:
+  qwen-models:

@@ -58,6 +58,27 @@ def create_app(model, max_input_tokens, chat_context_tokens=DEFAULT_CHAT_CONTEXT
             )
         return assistant_prefix
 
+    def read_layer_selection(payload):
+        """Validate the optional list of 1-based transformer layers to run."""
+        if "layers" not in payload:
+            return None
+        layers = payload.get("layers")
+        num_layers = int(getattr(model, "num_layers", 24))
+        if not isinstance(layers, list):
+            raise ValueError('"layers" must be a list of layer numbers.')
+        if not layers:
+            raise ValueError('"layers" must contain at least one layer.')
+        normalized = []
+        for layer in layers:
+            if isinstance(layer, bool) or not isinstance(layer, int):
+                raise ValueError('"layers" must contain integer layer numbers.')
+            if not 1 <= layer <= num_layers:
+                raise ValueError(
+                    f'"layers" must contain numbers from 1 to {num_layers}.'
+                )
+            normalized.append(layer)
+        return sorted(set(normalized))
+
     def read_sampling_options(payload, default_max_new_tokens):
         """Validate max_new_tokens, temperature, and top_p shared by generation routes."""
         max_new_tokens = payload.get("max_new_tokens", default_max_new_tokens)
@@ -85,6 +106,7 @@ def create_app(model, max_input_tokens, chat_context_tokens=DEFAULT_CHAT_CONTEXT
             mode=mode,
             mode_label=mode_label,
             chat_context_tokens=chat_context_tokens,
+            num_layers=int(getattr(model, "num_layers", 24)),
         )
 
     @app.get("/health")
@@ -137,6 +159,7 @@ def create_app(model, max_input_tokens, chat_context_tokens=DEFAULT_CHAT_CONTEXT
                 raise ValueError('Provide a non-empty string field named "prompt".')
             max_new_tokens, temperature, top_p = read_sampling_options(payload, 128)
             assistant_prefix = read_assistant_prefix(payload)
+            layers = read_layer_selection(payload)
 
             # Check prompt length in tokens before inference. Instruct mode also
             # counts chat-template and assistant-prefix tokens.
@@ -159,6 +182,7 @@ def create_app(model, max_input_tokens, chat_context_tokens=DEFAULT_CHAT_CONTEXT
                     temperature=temperature,
                     top_p=top_p,
                     assistant_prefix=assistant_prefix,
+                    layers=layers,
                 )
             print(
                 f"Request complete: {prompt_tokens} prompt tokens, "
@@ -166,11 +190,13 @@ def create_app(model, max_input_tokens, chat_context_tokens=DEFAULT_CHAT_CONTEXT
                 f"{metrics['tokens_per_second']:.2f} generated tokens/s.",
                 flush=True,
             )
+            num_layers = int(getattr(model, "num_layers", 24))
             return jsonify({
                 "text": text,
                 "prompt_tokens": prompt_tokens,
                 "generated_tokens": generated_tokens,
                 "assistant_prefix": assistant_prefix,
+                "layers": layers if layers is not None else list(range(1, num_layers + 1)),
                 "metrics": metrics,
                 "tokens": token_details,
             })

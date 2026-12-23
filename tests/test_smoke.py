@@ -9,7 +9,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from qwen_explorer.architecture import architecture_info, architecture_weight_stats
+import numpy as np
+
 from qwen_explorer.download import sha256_of
+from qwen_explorer.model import Qwen2Numpy
 from qwen_explorer.paths import MODEL_ROOT, model_dir_for
 from qwen_explorer.profiles import (
     MODEL_PROFILES,
@@ -565,6 +568,104 @@ class ServerSmokeTests(unittest.TestCase):
             )
 
 
+class LayerSelectionTests(unittest.TestCase):
+    def make_model(self):
+        model = Qwen2Numpy.__new__(Qwen2Numpy)
+        model.num_layers = 3
+        model.hidden_size = 4
+        model.num_heads = 2
+        model.num_kv_heads = 1
+        model.head_dim = 2
+        model.intermediate_size = 6
+        model.rms_norm_eps = 1e-6
+        model.rope_theta = 10000.0
+        model.trace_shapes = False
+        model._trace_this_forward = False
+        model._shape_trace_done = True
+        half = model.head_dim // 2
+        model.rope_inv_freq = 1.0 / (
+            model.rope_theta ** (np.arange(half, dtype=np.float32) / half)
+        )
+        rng = np.random.default_rng(7)
+        weights = {
+            "model.embed_tokens.weight": rng.normal(size=(7, 4)).astype(np.float32),
+            "model.norm.weight": np.ones(4, dtype=np.float32),
+        }
+        for layer_index in range(model.num_layers):
+            prefix = f"model.layers.{layer_index}."
+            weights[prefix + "input_layernorm.weight"] = np.ones(4, dtype=np.float32)
+            weights[prefix + "post_attention_layernorm.weight"] = np.ones(4, dtype=np.float32)
+            weights[prefix + "self_attn.q_proj.weight"] = rng.normal(size=(4, 4)).astype(np.float32)
+            weights[prefix + "self_attn.k_proj.weight"] = rng.normal(size=(2, 4)).astype(np.float32)
+            weights[prefix + "self_attn.v_proj.weight"] = rng.normal(size=(2, 4)).astype(np.float32)
+            weights[prefix + "self_attn.o_proj.weight"] = rng.normal(size=(4, 4)).astype(np.float32)
+            weights[prefix + "mlp.gate_proj.weight"] = rng.normal(size=(6, 4)).astype(np.float32)
+            weights[prefix + "mlp.up_proj.weight"] = rng.normal(size=(6, 4)).astype(np.float32)
+            weights[prefix + "mlp.down_proj.weight"] = rng.normal(size=(4, 6)).astype(np.float32)
+        model.weights = weights
+        return model
+
+    def test_skipped_layer_is_bypassed_unchanged(self):
+        model = self.make_model()
+        token_ids = [1, 2, 3]
+        full_logits, _ = model.forward(token_ids)
+        all_logits, _ = model.forward(token_ids, active_layers={0, 1, 2})
+        self.assertTrue(np.allclose(full_logits, all_logits))
+
+        subset_logits, _ = model.forward(token_ids, active_layers={0, 2})
+        self.assertFalse(np.allclose(full_logits, subset_logits))
+
+        # Zeroing layer 2's two residual writes should match skipping it.
+        for name in (
+            "model.layers.1.self_attn.o_proj.weight",
+            "model.layers.1.mlp.down_proj.weight",
+        ):
+            model.weights[name] = np.zeros_like(model.weights[name])
+        zeroed_logits, _ = model.forward(token_ids)
+        self.assertTrue(np.allclose(subset_logits, zeroed_logits))
+
+    def test_cached_decode_with_skipped_first_layer_matches_full_pass(self):
+        model = self.make_model()
+        active = {1, 2}
+        prompt_logits, cache = model.forward([1, 2, 3], active_layers=active)
+        step_logits, _ = model.forward(
+            [4], past_key_values=cache, active_layers=active
+        )
+        full_logits, _ = model.forward([1, 2, 3, 4], active_layers=active)
+        self.assertTrue(np.allclose(step_logits, full_logits))
+
+    def test_normalize_layers(self):
+        model = self.make_model()
+        self.assertIsNone(model._normalize_layers(None))
+        self.assertEqual(model._normalize_layers([3, 1, 3]), [1, 3])
+        for bad in ([], [0], [4], ["1"], [True]):
+            with self.assertRaises(ValueError):
+                model._normalize_layers(bad)
+
+    def test_generate_with_layer_subset_runs_autoregressively(self):
+        model = self.make_model()
+
+        class TinyTokenizer:
+            def encode(self, prompt, add_special_tokens=True):
+                return SimpleNamespace(ids=[1, 2])
+
+            def decode(self, ids, skip_special_tokens=True):
+                return "x" * len(ids)
+
+        model.tokenizer = TinyTokenizer()
+        model.mode = "base"
+        model.context_limit = 64
+        model.eos_token_id = None
+        text, prompt_tokens, generated_tokens, metrics, tokens = model.generate(
+            "test", max_new_tokens=4, temperature=0, layers=[2, 3]
+        )
+        self.assertEqual(prompt_tokens, 2)
+        self.assertEqual(generated_tokens, 4)
+        self.assertEqual(len(tokens), 4)
+        self.assertEqual(text, "xxxx")
+        self.assertGreaterEqual(metrics["tokens_per_second"], 0.0)
+
+
 class ServerSmokeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -584,6 +685,15 @@ class ServerSmokeTests(unittest.TestCase):
         page = response.get_data(as_text=True)
         self.assertIn('id="lens-panel"', page)
         self.assertIn('id="generate-panel"', page)
+        self.assertIn('id="tab-layers"', page)
+        self.assertIn('id="layers-panel"', page)
+        self.assertIn('id="layers-layer-grid"', page)
+        self.assertIn('id="layers-select-all"', page)
+        self.assertIn('id="layers-select-none"', page)
+        self.assertIn('id="layers-next-k"', page)
+        self.assertIn('id="layers-results"', page)
+        self.assertIn('data-num-layers="24"', page)
+        self.assertIn('Custom layers', page)
         self.assertIn('id="layer-range"', page)
         self.assertIn('id="final-prediction"', page)
         self.assertIn("Base · Local · NumPy", page)
@@ -615,16 +725,25 @@ class ServerSmokeTests(unittest.TestCase):
         self.assertNotIn("<script>", template_text)
         select = re.search(r'<select id="next-k">(.*?)</select>', template_text, re.S).group(1)
         self.assertEqual(re.findall(r"<option[^>]*>(\d+)</option>", select), ["5", "10", "15", "20"])
+        layers_select = re.search(
+            r'<select id="layers-next-k">(.*?)</select>', template_text, re.S
+        ).group(1)
+        self.assertEqual(
+            re.findall(r"<option[^>]*>(\d+)</option>", layers_select),
+            ["10", "15", "20"],
+        )
 
         css_response = self.client.get("/static/styles.css")
         self.assertEqual(css_response.status_code, 200)
         css_text_response = css_response.get_data(as_text=True)
         self.assertIn(".chat-messages", css_text_response)
+        self.assertIn(".layer-toggle", css_text_response)
         css_response.close()
         js_response = self.client.get("/static/app.js")
         self.assertEqual(js_response.status_code, 200)
         script = js_response.get_data(as_text=True)
         self.assertIn("document.body.dataset.chatContextTokens", script)
+        self.assertIn("buildLayerToggleGrid", script)
         self.assertNotIn("innerHTML", script)
         self.assertNotIn("eval(", script)
         js_response.close()
@@ -656,6 +775,19 @@ class ServerSmokeTests(unittest.TestCase):
         self.assertEqual(payload["text"], " hello")
         self.assertEqual(payload["tokens"], [{"token_id": 9, "text": " hello"}])
         self.assertIn("tokens_per_second", payload["metrics"])
+
+    def test_generate_accepts_layer_subset_and_rejects_bad_layers(self):
+        status, payload = self.post_json(
+            "/generate", {"prompt": "test", "layers": [24, 2, 2], "max_new_tokens": 10}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["layers"], [2, 24])
+        for bad_layers in ([], [0], [25], ["1"], "all", [True], None):
+            response = self.client.post(
+                "/generate", json={"prompt": "test", "layers": bad_layers}
+            )
+            self.assertEqual(response.status_code, 400, bad_layers)
+            self.assertIn("layers", response.get_json()["error"])
 
     def test_architecture_endpoint_returns_stage_graph(self):
         response = self.client.get("/architecture?tokens=5")

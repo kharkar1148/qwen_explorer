@@ -6,7 +6,7 @@
   <title>Qwen Model Explorer</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
 </head>
-<body data-mode="{{ mode }}" data-chat-context-tokens="{{ chat_context_tokens }}">
+<body data-mode="{{ mode }}" data-chat-context-tokens="{{ chat_context_tokens }}" data-num-layers="{{ num_layers }}">
   <main>
     <header class="hero">
       <div>
@@ -21,6 +21,7 @@
       <button id="tab-arch" class="tab-button" type="button" role="tab" aria-controls="arch-panel" aria-selected="false">Architecture</button>
       <button id="tab-lens" class="tab-button" type="button" role="tab" aria-controls="lens-panel" aria-selected="false">Layer tracing</button>
       <button id="tab-generate" class="tab-button" type="button" role="tab" aria-controls="generate-panel" aria-selected="false">Next tokens</button>
+      <button id="tab-layers" class="tab-button" type="button" role="tab" aria-controls="layers-panel" aria-selected="false">Custom layers</button>
     </div>
 
     <section id="lens-panel" class="tab-panel" role="tabpanel" aria-labelledby="tab-lens">
@@ -117,6 +118,56 @@
           <h2>Individual tokens</h2>
           <p class="hint">Each chip is one token selected by the model, in order. Spaces at the start of a token are shown as quoted text.</p>
           <div id="generated-token-list" class="token-list"></div>
+        </div>
+      </section>
+    </section>
+
+    <section id="layers-panel" class="tab-panel" role="tabpanel" aria-labelledby="tab-layers" hidden>
+      <section class="panel">
+        <form id="layers-form">
+          <label for="layers-prompt">Prompt to continue</label>
+          <textarea id="layers-prompt" required>The sun rises in the</textarea>
+          <div class="prefix-wrap instruct-only" hidden>
+            <label for="layers-prefix">Assistant prefix (optional)</label>
+            <input id="layers-prefix" class="text-input" type="text" autocomplete="off" spellcheck="false" placeholder="For example: The">
+            <p class="field-hint">Placed inside the assistant turn before generation. Generated text continues after this prefix.</p>
+          </div>
+          <div class="layer-picker">
+            <div class="layer-picker-head">
+              <label>Transformer layers to run</label>
+              <div class="layer-picker-actions">
+                <span id="layers-selected-count" class="layer-picker-count">{{ num_layers }} of {{ num_layers }} selected</span>
+                <button id="layers-select-all" class="secondary-button small-button" type="button">Select all</button>
+                <button id="layers-select-none" class="secondary-button small-button" type="button">Clear</button>
+              </div>
+            </div>
+            <div id="layers-layer-grid" class="layer-toggle-grid" role="group" aria-label="Choose which transformer layers run"></div>
+            <p class="field-hint">Deselected layers are skipped completely: the residual stream passes through them unchanged. Selected layers run in their original order.</p>
+          </div>
+          <div class="controls layers-controls">
+            <div>
+              <label for="layers-next-k">Max new tokens (10–20)</label>
+              <select id="layers-next-k">
+                <option selected>10</option><option>15</option><option>20</option>
+              </select>
+            </div>
+            <button id="run-layers" class="primary-button" type="submit">Generate with selected layers</button>
+          </div>
+          <p class="form-hint">Runs only the layers you switch on, then predicts the next token autoregressively up to the chosen limit. This is an experiment: skipping layers changes the model's predictions.</p>
+        </form>
+        <div id="layers-status" role="status" aria-live="polite"></div>
+      </section>
+      <section id="layers-results" class="result-panel" hidden aria-label="Custom layer generation results">
+        <div class="panel">
+          <h2>Generated continuation</h2>
+          <div id="layers-summary" class="summary"></div>
+          <pre id="layers-generated-text"></pre>
+          <p id="layers-generation-summary" class="hint"></p>
+        </div>
+        <div class="panel">
+          <h2>Individual tokens</h2>
+          <p class="hint">Each chip is one token selected by the model, in order, using the chosen layer subset.</p>
+          <div id="layers-generated-token-list" class="token-list"></div>
         </div>
       </section>
     </section>

@@ -20,6 +20,23 @@ const lensForm = document.querySelector('#lens-form');
     });
     const lensTab = document.querySelector('#tab-lens');
     const generateTab = document.querySelector('#tab-generate');
+    const layersTab = document.querySelector('#tab-layers');
+    const layersPanel = document.querySelector('#layers-panel');
+    const layersForm = document.querySelector('#layers-form');
+    const layersPrompt = document.querySelector('#layers-prompt');
+    const layersPrefix = document.querySelector('#layers-prefix');
+    const layersNextK = document.querySelector('#layers-next-k');
+    const layersButton = document.querySelector('#run-layers');
+    const layersStatus = document.querySelector('#layers-status');
+    const layersResults = document.querySelector('#layers-results');
+    const layersSummary = document.querySelector('#layers-summary');
+    const layersGeneratedText = document.querySelector('#layers-generated-text');
+    const layersGenerationSummary = document.querySelector('#layers-generation-summary');
+    const layersGeneratedTokenList = document.querySelector('#layers-generated-token-list');
+    const layersSelectedCount = document.querySelector('#layers-selected-count');
+    const layersLayerGrid = document.querySelector('#layers-layer-grid');
+    const layersSelectAll = document.querySelector('#layers-select-all');
+    const layersSelectNone = document.querySelector('#layers-select-none');
     const chatTab = document.querySelector('#tab-chat');
     const chatPanel = document.querySelector('#chat-panel');
     const chatForm = document.querySelector('#chat-form');
@@ -71,8 +88,20 @@ const lensForm = document.querySelector('#lens-form');
     }
 
     function selectTab(name) {
-      const panels = { chat: chatPanel, arch: archPanel, lens: lensPanel, generate: generatePanel };
-      const tabs = { chat: chatTab, arch: archTab, lens: lensTab, generate: generateTab };
+      const panels = {
+        chat: chatPanel,
+        arch: archPanel,
+        lens: lensPanel,
+        generate: generatePanel,
+        layers: layersPanel,
+      };
+      const tabs = {
+        chat: chatTab,
+        arch: archTab,
+        lens: lensTab,
+        generate: generateTab,
+        layers: layersTab,
+      };
       for (const key of Object.keys(panels)) {
         const active = key === name;
         tabs[key].setAttribute('aria-selected', String(active));
@@ -227,6 +256,7 @@ const lensForm = document.querySelector('#lens-form');
     playButton.addEventListener('click', togglePlayback);
     lensTab.addEventListener('click', () => selectTab('lens'));
     generateTab.addEventListener('click', () => selectTab('generate'));
+    layersTab.addEventListener('click', () => selectTab('layers'));
     chatTab.addEventListener('click', () => selectTab('chat'));
     archTab.addEventListener('click', () => selectTab('arch'));
 
@@ -303,6 +333,138 @@ const lensForm = document.querySelector('#lens-form');
         generateButton.disabled = false;
       }
     });
+
+    const totalLayers = Number(document.body.dataset.numLayers) || 24;
+    const selectedLayers = new Set();
+    for (let layer = 1; layer <= totalLayers; layer += 1) {
+      selectedLayers.add(layer);
+    }
+    let layersBusy = false;
+
+    function updateLayerSelectionUI() {
+      layersLayerGrid.querySelectorAll('.layer-toggle').forEach(button => {
+        const layer = Number(button.dataset.layer);
+        button.setAttribute('aria-pressed', String(selectedLayers.has(layer)));
+      });
+      layersSelectedCount.textContent = `${selectedLayers.size} of ${totalLayers} selected`;
+      layersButton.disabled = layersBusy || selectedLayers.size === 0;
+      if (selectedLayers.size === 0) {
+        layersStatus.className = '';
+        layersStatus.textContent = 'Select at least one layer to run.';
+      } else if (layersStatus.textContent === 'Select at least one layer to run.') {
+        layersStatus.textContent = '';
+      }
+    }
+
+    function buildLayerToggleGrid() {
+      layersLayerGrid.replaceChildren();
+      for (let layer = 1; layer <= totalLayers; layer += 1) {
+        const button = element('button', 'layer-toggle', String(layer));
+        button.type = 'button';
+        button.dataset.layer = String(layer);
+        button.title = `Layer ${layer} of ${totalLayers}`;
+        button.addEventListener('click', () => {
+          if (layersBusy) return;
+          if (selectedLayers.has(layer)) {
+            selectedLayers.delete(layer);
+          } else {
+            selectedLayers.add(layer);
+          }
+          updateLayerSelectionUI();
+        });
+        layersLayerGrid.append(button);
+      }
+      updateLayerSelectionUI();
+    }
+
+    layersSelectAll.addEventListener('click', () => {
+      if (layersBusy) return;
+      for (let layer = 1; layer <= totalLayers; layer += 1) {
+        selectedLayers.add(layer);
+      }
+      updateLayerSelectionUI();
+    });
+
+    layersSelectNone.addEventListener('click', () => {
+      if (layersBusy) return;
+      selectedLayers.clear();
+      updateLayerSelectionUI();
+    });
+
+    layersForm.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (layersBusy) return;
+      const chosenLayers = [...selectedLayers].sort((a, b) => a - b);
+      if (!chosenLayers.length) {
+        layersStatus.className = 'error';
+        layersStatus.textContent = 'Select at least one layer to run.';
+        return;
+      }
+      layersBusy = true;
+      updateLayerSelectionUI();
+      layersStatus.className = '';
+      layersStatus.textContent =
+        `Generating with ${chosenLayers.length} of ${totalLayers} layers…`;
+      try {
+        const response = await fetch('/generate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            prompt: layersPrompt.value,
+            assistant_prefix: isInstruct ? layersPrefix.value : '',
+            max_new_tokens: Number(layersNextK.value),
+            temperature: 0,
+            layers: chosenLayers,
+          }),
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || 'Custom layer generation failed.');
+
+        const usedLayers = data.layers || chosenLayers;
+        layersSummary.replaceChildren();
+        const pills = [
+          `${data.prompt_tokens} prompt tokens`,
+          `${usedLayers.length} of ${totalLayers} layers`,
+          `${(data.metrics.total_ms / 1000).toFixed(2)} seconds`,
+        ];
+        if (data.assistant_prefix) {
+          pills.unshift(`Assistant prefix: ${JSON.stringify(data.assistant_prefix)}`);
+        }
+        pills.forEach(value => layersSummary.append(element('span', 'pill', value)));
+
+        layersGeneratedText.textContent =
+          data.text || '(No visible text was generated.)';
+        const prefixNote = data.assistant_prefix
+          ? `Assistant prefix: ${JSON.stringify(data.assistant_prefix)} · `
+          : '';
+        layersGenerationSummary.textContent =
+          prefixNote +
+          `${data.generated_tokens} tokens · ` +
+          `${data.metrics.tokens_per_second.toFixed(2)} tokens/second · ` +
+          `${data.metrics.total_ms.toFixed(0)} ms total`;
+        layersGeneratedTokenList.replaceChildren();
+        data.tokens.forEach((token, index) => {
+          const chip = element('div', 'token-chip');
+          chip.title = `Token ID ${token.token_id}`;
+          chip.append(element('strong', '', `Token ${index + 1} · ID ${token.token_id}`));
+          chip.append(document.createTextNode(JSON.stringify(token.text)));
+          layersGeneratedTokenList.append(chip);
+        });
+        layersResults.hidden = false;
+        layersStatus.textContent =
+          usedLayers.length === totalLayers
+            ? `Done. Ran all ${totalLayers} layers.`
+            : `Done. Ran ${usedLayers.length} of ${totalLayers} layers.`;
+      } catch (error) {
+        layersStatus.className = 'error';
+        layersStatus.textContent = error.message;
+      } finally {
+        layersBusy = false;
+        updateLayerSelectionUI();
+      }
+    });
+
+    buildLayerToggleGrid();
 
     let chatHistory = [];
     let chatSummary = '';

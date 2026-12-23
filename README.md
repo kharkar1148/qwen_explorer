@@ -11,6 +11,7 @@ The goal is learning: every matrix operation and generation step is implemented 
 - **Interactive browser UI** with separate tabs:
   - **Layer tracing** — a Logit Lens view with a layer slider, play/pause, final greedy prediction, probability bars, and a heatmap.
   - **Next tokens** — generate up to 5–20 new tokens after the prompt in steps of 5, greedily, and inspect the continuation and individual tokens.
+  - **Custom layers** — toggle individual transformer layers on or off (all on by default) and generate 10–20 next tokens using only the selected layers.
   - **Chat** (Instruct mode only) — a multi-turn chat with streamed replies, per-turn context-budget meters, automatic compaction of older turns into a summary, and per-reply speed metrics.
   - **Architecture** — an interactive, layer-by-layer walkthrough of every math operation applied to the input token vectors, with clickable explanations and live shapes for a chosen sequence length.
 - **Flask server** serving a Jinja HTML template plus separate static CSS/JS assets, with `/generate`, `/logit-lens`, `/chat`, `/chat/reset`, and `/architecture` API endpoints, generation timings, and token details.
@@ -102,7 +103,7 @@ If you use a custom model folder, pass its exact path to `qwen-explorer` or `qwe
 
 - **Base (`--mode base`)** keeps your prompt as plain text and predicts a continuation. This is the default and matches the original behavior.
 - **Instruct (`--mode instruct`)** loads the Instruct weights, applies the Qwen chat template automatically (`system` message, `user` message, then an `assistant` start), and stops at its `<|im_end|>` token. Both Logit Lens and generation receive the formatted prompt; the formatted system and user tokens are included in `prompt_tokens`.
-- Both Instruct tabs expose an optional **Assistant prefix** field. Text entered there is placed *inside* the assistant turn (for example `The` after `<|im_start|>assistant\n`), so Logit Lens traces the token that follows it and generation continues from it. This is different from appending text to the user prompt.
+- The prompt-based tabs (Layer tracing, Next tokens, and Custom layers) expose an optional **Assistant prefix** field in Instruct mode. Text entered there is placed *inside* the assistant turn (for example `The` after `<|im_start|>assistant\n`), so Logit Lens traces the token that follows it and generation continues from it. This is different from appending text to the user prompt.
 - **Chat** is only shown in Instruct mode. It sends the full alternating user/assistant history through the Qwen chat template, streams the reply, and reuses the previous turn's KV cache for the matching token prefix so follow-up turns do not reprocess the whole conversation.
 
 The browser header shows the active mode. One server loads one mode at a time. To compare modes, you can run two servers on different ports if you have enough RAM:
@@ -129,6 +130,15 @@ A Logit Lens result is a probe: it applies the model's final RMSNorm and output 
 ### Next tokens
 
 Enter a prompt and choose a maximum of **5, 10, 15, or 20 new tokens** to generate. The limit counts tokens produced after the prompt, not the prompt itself; generation can still stop earlier when the model emits its end token. This tab uses the normal generation path with greedy decoding (`temperature=0`) and does not collect layer traces.
+
+### Custom layers
+
+The **Custom layers** tab lets you experiment with which transformer blocks actually run:
+
+- All 24 layers are switched on by default. Click layer buttons to toggle individual layers, or use **Select all** / **Clear**.
+- Skipped layers are bypassed completely: their attention and MLP sublayers are not executed, and the residual stream passes through unchanged. Selected layers still run in their original order.
+- Choose **10, 15, or 20** new tokens (greedy decoding). The response shows the continuation, individual tokens, and how many layers ran.
+- Skipping layers changes the model's predictions; the output is not expected to match the full model.
 
 ### Chat (Instruct mode)
 
@@ -196,6 +206,7 @@ Request fields:
 - `temperature` (optional, default `0.7`): 0 to 2. Use `0` for greedy selection.
 - `top_p` (optional, default `0.9`): greater than 0 and at most 1.
 - `assistant_prefix` (optional, Instruct mode only): text placed inside the assistant turn before generation, for example `"The"`. Rejected in Base mode.
+- `layers` (optional): list of 1-based transformer layer numbers to run, for example `[1, 2, 5, 24]`. Omitted layers are skipped completely so the residual stream passes through unchanged. Defaults to all layers when omitted; an empty list or out-of-range value is rejected. The response's `layers` field reports the layers that ran.
 
 For example, to continue from an assistant prefix in Instruct mode:
 

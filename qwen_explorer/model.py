@@ -221,8 +221,14 @@ class Qwen2Numpy:
         self._log_shape("cached values", value)
         return attended, key, value
 
-    def forward(self, token_ids, past_key_values=None, hidden_state_callback=None):
-        """Process tokens; optionally report each layer's final-position vector."""
+    def forward(self, token_ids, past_key_values=None, hidden_state_callback=None,
+                active_layers=None):
+        """Process tokens; optionally skip layers and report layer vectors.
+
+        active_layers is an optional set of zero-based layer indices. Layers not
+        in the set are skipped completely, so the residual stream passes through
+        them unchanged. When None, every layer runs.
+        """
         # Detailed per-operation dimensions are shown for the first model pass
         # only; later generated tokens use the same operations with sequence size 1.
         self._trace_this_forward = self.trace_shapes and not self._shape_trace_done
@@ -230,7 +236,15 @@ class Qwen2Numpy:
             print("Shape trace: following tensor dimensions through the first pass:", flush=True)
         token_ids = np.asarray(token_ids, dtype=np.int64)
         self._log_shape("input token IDs", token_ids)
-        past_length = 0 if past_key_values is None else past_key_values[0][0].shape[0]
+        if past_key_values is None:
+            past_length = 0
+        else:
+            # If the first layer was skipped its cache entry is (None, None), so
+            # find the first active layer's cached key to recover the prefix length.
+            past_length = next(
+                (key.shape[0] for key, _value in past_key_values if key is not None),
+                0,
+            )
         positions = np.arange(past_length, past_length + len(token_ids), dtype=np.int64)
         embedding = self._weight("model.embed_tokens.weight")
         self._log_shape("embedding table (vocabulary, hidden width)", embedding)
@@ -242,6 +256,11 @@ class Qwen2Numpy:
         new_key_values = []
 
         for layer_index in range(self.num_layers):
+            if active_layers is not None and layer_index not in active_layers:
+                # Skipped layers are bypassed entirely; keep a cache placeholder
+                # so remaining layers still align with their original indices.
+                new_key_values.append((None, None))
+                continue
             prefix = f"model.layers.{layer_index}."
             if self._trace_this_forward:
                 print(f"    Transformer layer {layer_index + 1}/{self.num_layers}", flush=True)
@@ -367,12 +386,39 @@ class Qwen2Numpy:
         probabilities /= probabilities.sum()
         return int(random_generator.choice(len(probabilities), p=probabilities))
 
+    def _normalize_layers(self, layers):
+        """Validate optional 1-based layer numbers and return sorted unique values."""
+        if layers is None:
+            return None
+        if isinstance(layers, (str, bytes)) or not hasattr(layers, "__iter__"):
+            raise ValueError("layers must be a list of layer numbers.")
+        normalized = []
+        for layer in layers:
+            if isinstance(layer, bool) or not isinstance(layer, int):
+                raise ValueError("layers must contain integer layer numbers.")
+            if not 1 <= layer <= self.num_layers:
+                raise ValueError(
+                    f"layers must contain numbers from 1 to {self.num_layers}."
+                )
+            normalized.append(layer)
+        if not normalized:
+            raise ValueError("Select at least one layer to run.")
+        return sorted(set(normalized))
+
     def generate(self, prompt, max_new_tokens=128, temperature=0.7, top_p=0.9,
-                 assistant_prefix=""):
+                 assistant_prefix="", layers=None):
         """Generate text and return its timing/speed metrics along with token counts.
 
         In Instruct mode, generation continues after assistant_prefix when given.
+        layers optionally lists the 1-based transformer layers to run; omitted
+        layers are skipped and the residual stream passes through them unchanged.
         """
+        selected_layers = self._normalize_layers(layers)
+        active_layers = (
+            None
+            if selected_layers is None
+            else {layer - 1 for layer in selected_layers}
+        )
         generation_started = time.perf_counter()
         print("\nRequest: converting prompt text into token IDs ...", flush=True)
         encoded = self.tokenizer.encode(
@@ -392,7 +438,7 @@ class Qwen2Numpy:
         # new token would need to recompute the entire prompt and prior output.
         print("Prompt pass: running the model over the input tokens ...", flush=True)
         prompt_processing_started = time.perf_counter()
-        logits, cache = self.forward(input_ids)
+        logits, cache = self.forward(input_ids, active_layers=active_layers)
         prompt_processing_seconds = time.perf_counter() - prompt_processing_started
         print(
             f"Prompt pass complete in {prompt_processing_seconds * 1000:.1f} ms; "
@@ -415,7 +461,11 @@ class Qwen2Numpy:
             # There is no need to run the model again after the final requested
             # token; the next-token scores would not be used.
             if token_index + 1 < max_new_tokens:
-                logits, cache = self.forward([next_id], past_key_values=cache)
+                logits, cache = self.forward(
+                    [next_id],
+                    past_key_values=cache,
+                    active_layers=active_layers,
+                )
             if len(output_ids) % 10 == 0:
                 elapsed = time.perf_counter() - decoding_started
                 print(

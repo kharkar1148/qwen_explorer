@@ -309,8 +309,8 @@
       main { width: min(100% - 28px, 1060px); padding: 28px 0 48px; }
       .hero { margin-bottom: 24px; gap: 14px; }
       .panel { padding: 18px; }
-      .tabbar { display: flex; width: 100%; }
-      .tab-button { flex: 1; padding: 0 10px; }
+      .tabbar { display: flex; flex-wrap: wrap; width: 100%; }
+      .tab-button { flex: 1 1 auto; padding: 0 10px; }
       .controls { grid-template-columns: minmax(0, 1fr); gap: 14px; }
       .controls .primary-button { width: 100%; padding: 0 14px; font-size: 0.9rem; }
       .layer { padding: 15px; }

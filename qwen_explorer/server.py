@@ -393,7 +393,7 @@ def create_app(model, max_input_tokens, chat_context_tokens=DEFAULT_CHAT_CONTEXT
     def not_found(_error):
         return json_error(
             "Not found. Try GET /, GET /health, GET /architecture, POST /generate, "
-            "POST /chat, or POST /chat/reset.",
+            "POST /logit-lens, POST /chat, or POST /chat/reset.",
             404,
         )
 

@@ -367,7 +367,259 @@ class ServerSmokeTests(unittest.TestCase):
 
         css_response = self.client.get("/static/styles.css")
         self.assertEqual(css_response.status_code, 200)
-        self.assertIn(".chat-messages", css_response.get_data(as_text=True))
+        css_text_response = css_response.get_data(as_text=True)
+        self.assertIn(".chat-messages", css_text_response)
+        css_response.close()
+        js_response = self.client.get("/static/app.js")
+        self.assertEqual(js_response.status_code, 200)
+        script = js_response.get_data(as_text=True)
+        self.assertIn("document.body.dataset.chatContextTokens", script)
+        self.assertNotIn("innerHTML", script)
+        self.assertNotIn("eval(", script)
+        js_response.close()
+        self.assertTrue(STYLES_PATH.is_file())
+        self.assertTrue(APP_JS_PATH.is_file())
+
+        # The UI must stay self-contained: no Google Fonts, CDNs, analytics,
+        # or any other third-party browser requests.
+        css_text = STYLES_PATH.read_text(encoding="utf-8")
+        for text in (template_text, css_text, script):
+            self.assertNotIn("@import", text)
+            self.assertNotIn("fonts.googleapis", text)
+            self.assertNotIn("fonts.gstatic", text)
+            self.assertNotIn("google-analytics", text)
+            self.assertNotRegex(text, r'(?:src|href)\s*=\s*["\']https?://')
+            self.assertNotRegex(text, r'url\(\s*["\']?https?://')
+        self.assertNotIn("Inter,", css_text)
+
+    def test_health(self):
+        response = self.client.get("/health")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json(), {"status": "ok"})
+
+    def test_generate_returns_tokens_and_metrics(self):
+        status, payload = self.post_json(
+            "/generate", {"prompt": "test", "max_new_tokens": 1, "temperature": 0}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["text"], " hello")
+        self.assertEqual(payload["tokens"], [{"token_id": 9, "text": " hello"}])
+        self.assertIn("tokens_per_second", payload["metrics"])
+
+    def test_architecture_endpoint_returns_stage_graph(self):
+        response = self.client.get("/architecture?tokens=5")
+        self.assertEqual(response.status_code, 200)
+        data = response.get_json()
+        self.assertEqual(data["model_name"], "Qwen2.5-0.5B")
+        self.assertEqual(data["dimensions"]["tokens"], 5)
+        self.assertEqual(data["dimensions"]["hidden_size"], 896)
+        self.assertEqual(data["dimensions"]["num_layers"], 24)
+        stages = {stage["id"]: stage for stage in data["stages"]}
+        self.assertEqual(list(stages), ["embedding", "layer", "output"])
+        self.assertEqual(stages["layer"]["repeat"], 24)
+        layer_ops = {item["id"]: item for item in stages["layer"]["ops"]}
+        self.assertEqual(layer_ops["q_proj"]["output_shape"], [5, 14, 64])
+        self.assertEqual(layer_ops["k_proj"]["output_shape"], [5, 2, 64])
+        self.assertEqual(layer_ops["attention_scores"]["output_shape"], [2, 7, 5, 5])
+        self.assertEqual(layer_ops["silu"]["output_shape"], [5, 4864])
+        self.assertEqual(layer_ops["residual_mlp"]["output_shape"], [5, 896])
+        self.assertEqual(stages["embedding"]["ops"][0]["output_shape"], [5, 896])
+        self.assertEqual(stages["output"]["ops"][1]["output_shape"], [151936])
+        self.assertEqual(len(data["layers"]), 24)
+        self.assertEqual(data["layers"][0]["prefix"], "model.layers.0")
+        self.assertEqual(
+            data["layers"][0]["ops"]["q_proj"]["weight_name"],
+            "model.layers.0.self_attn.q_proj.weight",
+        )
+        self.assertEqual(
+            data["layers"][1]["ops"]["q_proj"]["weight_name"],
+            "model.layers.1.self_attn.q_proj.weight",
+        )
+        self.assertEqual(data["layers"][0]["ops"]["q_proj"]["weight_shape"], [896, 896])
+        self.assertIn("token_embedding", data["global_ops"])
+        for stage in data["stages"]:
+            for item in stage["ops"]:
+                for key in (
+                    "id", "name", "category", "short", "formula", "input_shape",
+                    "output_shape", "summary", "detail", "tip",
+                ):
+                    self.assertIn(key, item)
+        bad = self.client.get("/architecture?tokens=0")
+        self.assertEqual(bad.status_code, 400)
+        bad_text = self.client.get("/architecture?tokens=abc")
+        self.assertEqual(bad_text.status_code, 400)
+
+    def test_logit_lens_returns_layers(self):
+        status, payload = self.post_json("/logit-lens", {"prompt": "test", "top_k": 3})
+        self.assertEqual(status, 200)
+        self.assertEqual(len(payload["layers"]), 2)
+        self.assertEqual(payload["layers"][-1]["top_tokens"][0]["token_id"], 9)
+
+    def test_base_rejects_assistant_prefix(self):
+        with self.assertRaises(ValueError):
+            format_prompt("Hello", "base", assistant_prefix="The")
+
+    def test_instruct_chat_formats_all_turns(self):
+        formatted = format_chat(
+            [
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "Hello!"},
+                {"role": "user", "content": "How are you?"},
+            ],
+            "instruct",
+        )
+        self.assertTrue(formatted.startswith("<|im_start|>system\n"))
+        self.assertIn("<|im_start|>user\nHi<|im_end|>\n", formatted)
+        self.assertIn("<|im_start|>assistant\nHello!<|im_end|>\n", formatted)
+        self.assertIn(
+            "<|im_start|>user\nHow are you?<|im_end|>\n<|im_start|>assistant\n",
+            formatted,
+        )
+        self.assertEqual(formatted.count("<|im_start|>"), 5)
+
+    def test_instruct_chat_summary_is_placed_in_system_message(self):
+        formatted = format_chat(
+            [{"role": "user", "content": "And what did I say my name was?"}],
+            "instruct",
+            summary="The user said their name is Ada.",
+        )
+        self.assertIn(
+            "<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. "
+            "You are a helpful assistant.\n\nSummary of earlier conversation:\n"
+            "The user said their name is Ada.<|im_end|>\n",
+            formatted,
+        )
+        with self.assertRaises(ValueError):
+            format_chat([{"role": "user", "content": "Hi"}], "instruct", summary=123)
+
+    def test_chat_rejects_base_and_invalid_histories(self):
+        messages = [{"role": "user", "content": "Hi"}]
+        with self.assertRaises(ValueError):
+            format_chat(messages, "base")
+        with self.assertRaises(ValueError):
+            format_chat([], "instruct")
+        with self.assertRaises(ValueError):
+            format_chat(
+                [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello"}],
+                "instruct",
+            )
+        with self.assertRaises(ValueError):
+            format_chat(
+                [
+                    {"role": "assistant", "content": "Hello"},
+                    {"role": "user", "content": "Hi"},
+                ],
+                "instruct",
+            )
+        with self.assertRaises(ValueError):
+            format_chat([{"role": "user", "content": "   "}], "instruct")
+
+    def test_trim_chat_messages_drops_oldest_turns_and_keeps_latest(self):
+        messages = [
+            {"role": "user", "content": "u1"},
+            {"role": "assistant", "content": "a1"},
+            {"role": "user", "content": "u2"},
+            {"role": "assistant", "content": "a2"},
+            {"role": "user", "content": "u3"},
+        ]
+        # Count tokens as characters; the template overhead is about 70 chars.
+        kept, trimmed, tokens = trim_chat_messages(
+            messages,
+            "instruct",
+            max_context_tokens=230,
+            max_new_tokens=10,
+            count_tokens=len,
+            headroom=0,
+        )
+        self.assertEqual(trimmed, 2)
+        self.assertEqual([item["content"] for item in kept], ["u2", "a2", "u3"])
+        self.assertLessEqual(tokens + 10, 230)
+        self.assertIn("u3", format_chat(kept, "instruct"))
+
+        # Trimming frees extra headroom for future turns when requested.
+        longer_history = [
+            {"role": "user", "content": "x" * 120},
+            {"role": "assistant", "content": "y" * 120},
+            *messages,
+        ]
+        kept_headroom, trimmed_headroom, tokens_headroom = trim_chat_messages(
+            longer_history,
+            "instruct",
+            max_context_tokens=400,
+            max_new_tokens=10,
+            count_tokens=len,
+            headroom=100,
+        )
+        self.assertEqual(trimmed_headroom, 2)
+        self.assertLessEqual(tokens_headroom + 10 + 100, 400)
+        self.assertEqual([item["content"] for item in kept_headroom], ["u1", "a1", "u2", "a2", "u3"])
+
+    def test_trim_chat_messages_rejects_oversized_latest_message(self):
+        with self.assertRaises(ValueError):
+            trim_chat_messages(
+                [{"role": "user", "content": "x" * 300}],
+                "instruct",
+                max_context_tokens=100,
+                max_new_tokens=10,
+                count_tokens=len,
+            )
+
+
+class ServerSmokeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = create_app(FakeModel(), 4096)
+        cls.client = cls.app.test_client()
+
+    def post_json(self, path, payload):
+        response = self.client.post(path, json=payload)
+        return response.status_code, response.get_json()
+
+    def test_ui_page_and_static_assets(self):
+        response = self.client.get("/")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers.get("Referrer-Policy"), "no-referrer")
+        self.assertIn("default-src 'self'", response.headers.get("Content-Security-Policy", ""))
+        self.assertIn("script-src 'self'", response.headers.get("Content-Security-Policy", ""))
+        page = response.get_data(as_text=True)
+        self.assertIn('id="lens-panel"', page)
+        self.assertIn('id="generate-panel"', page)
+        self.assertIn('id="layer-range"', page)
+        self.assertIn('id="final-prediction"', page)
+        self.assertIn("Base · Local · NumPy", page)
+        self.assertIn('data-mode="base"', page)
+        self.assertIn('data-chat-context-tokens="8192"', page)
+        self.assertIn('id="lens-prefix"', page)
+        self.assertIn('id="generate-prefix"', page)
+        self.assertIn('id="chat-panel"', page)
+        self.assertIn('id="tab-chat"', page)
+        self.assertIn('id="chat-messages"', page)
+        self.assertIn('id="chat-input"', page)
+        self.assertIn('id="chat-context-label"', page)
+        self.assertIn('id="chat-context-fill"', page)
+        self.assertIn('id="chat-summary-card"', page)
+        self.assertIn('id="tab-arch"', page)
+        self.assertIn('id="arch-panel"', page)
+        self.assertIn('id="arch-tokens"', page)
+        self.assertIn('id="arch-flow"', page)
+        self.assertIn('id="arch-detail"', page)
+        self.assertIn('id="arch-layer-grid"', page)
+        self.assertIn('id="arch-layer-info"', page)
+        self.assertNotIn("__CHAT_CONTEXT_TOKENS__", page)
+        self.assertNotIn("__MODEL_MODE__", page)
+        self.assertIn('/static/styles.css', page)
+        self.assertIn('/static/app.js', page)
+        template_text = TEMPLATE_PATH.read_text(encoding="utf-8")
+        self.assertIn("Qwen Model Explorer", template_text)
+        self.assertIn("{{ chat_context_tokens }}", template_text)
+        self.assertNotIn("<script>", template_text)
+        select = re.search(r'<select id="next-k">(.*?)</select>', template_text, re.S).group(1)
+        self.assertEqual(re.findall(r"<option[^>]*>(\d+)</option>", select), ["5", "10", "15", "20"])
+
+        css_response = self.client.get("/static/styles.css")
+        self.assertEqual(css_response.status_code, 200)
+        css_text_response = css_response.get_data(as_text=True)
+        self.assertIn(".chat-messages", css_text_response)
         css_response.close()
         js_response = self.client.get("/static/app.js")
         self.assertEqual(js_response.status_code, 200)

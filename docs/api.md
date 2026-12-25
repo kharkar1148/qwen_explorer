@@ -29,6 +29,7 @@ Request fields:
 - `temperature` (optional, default `0.7`): 0 to 2; use `0` for greedy selection.
 - `top_p` (optional, default `0.9`): greater than 0 and at most 1.
 - `assistant_prefix` (optional, Instruct only): text inside the assistant turn before generation, e.g. `"The"`.
+- `system_prompt` (optional, Instruct only): a string that replaces the default Qwen system prompt. Omit it or send a blank string to use the default.
 - `layers` (optional): list of 1-based transformer layer numbers to run, e.g. `[1, 2, 5, 24]`. Omitted layers are skipped; defaults to all layers.
 
 In Instruct mode, the server formats the prompt with the Qwen chat template. The result includes `text`, `prompt_tokens`, `generated_tokens`, `metrics`, and `tokens` (token IDs and decoded text). Metrics include time to first token, prompt processing time and throughput, decode time and throughput, and total time. Generation is returned after completion rather than streamed.
@@ -56,6 +57,7 @@ curl -N http://127.0.0.1:8000/chat \
 Other fields:
 
 - `summary` (optional): compacted earlier context returned by the previous response.
+- `system_prompt` (optional): a string that replaces the default Qwen system prompt for the reply. Omit it or send a blank string to use the default. Include it on each follow-up to keep using the same instructions.
 - `max_new_tokens` (optional, default `256`): integer from 1 to 2048.
 - `temperature` (optional, default `0.7`): 0 to 2.
 - `top_p` (optional, default `0.9`): greater than 0 and at most 1.

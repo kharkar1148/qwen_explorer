@@ -406,10 +406,11 @@ class Qwen2Numpy:
         return sorted(set(normalized))
 
     def generate(self, prompt, max_new_tokens=128, temperature=0.7, top_p=0.9,
-                 assistant_prefix="", layers=None):
+                 assistant_prefix="", layers=None, *, system_prompt=""):
         """Generate text and return its timing/speed metrics along with token counts.
 
         In Instruct mode, generation continues after assistant_prefix when given.
+        system_prompt can override the default instructions.
         layers optionally lists the 1-based transformer layers to run; omitted
         layers are skipped and the residual stream passes through them unchanged.
         """
@@ -422,7 +423,7 @@ class Qwen2Numpy:
         generation_started = time.perf_counter()
         print("\nRequest: converting prompt text into token IDs ...", flush=True)
         encoded = self.tokenizer.encode(
-            format_prompt(prompt, self.mode, assistant_prefix),
+            format_prompt(prompt, self.mode, assistant_prefix, system_prompt=system_prompt),
             add_special_tokens=True,
         )
         input_ids = encoded.ids
@@ -551,6 +552,8 @@ class Qwen2Numpy:
             "names, decisions, and open questions. Write only the summary."
         )
         summary_request = list(older_messages) + [{"role": "user", "content": instruction}]
+        # Use the default system prompt so reply instructions (such as JSON-only
+        # output) do not interfere with writing the summary.
         prompt = format_chat(summary_request, self.mode, summary=existing_summary)
         input_ids = self.tokenizer.encode(prompt, add_special_tokens=True).ids
         common, past = self._matching_cache_prefix(input_ids)
@@ -574,7 +577,8 @@ class Qwen2Numpy:
         )
         return summary
 
-    def _compact_chat(self, messages, summary, max_context_tokens, max_new_tokens, on_compact):
+    def _compact_chat(self, messages, summary, max_context_tokens, max_new_tokens, on_compact,
+                      system_prompt=""):
         """Compact older turns into summary when the prompt plus reply exceed the budget."""
         cleaned = validate_chat_messages(messages)
         if not isinstance(summary, str):
@@ -590,7 +594,7 @@ class Qwen2Numpy:
         count_tokens = lambda text: len(
             self.tokenizer.encode(text, add_special_tokens=True).ids
         )
-        prompt_text = format_chat(cleaned, self.mode, summary=summary)
+        prompt_text = format_chat(cleaned, self.mode, summary=summary, system_prompt=system_prompt)
         input_ids = self.tokenizer.encode(prompt_text, add_special_tokens=True).ids
         prompt_tokens = len(input_ids)
         if prompt_tokens + max_new_tokens <= max_context_tokens:
@@ -611,7 +615,7 @@ class Qwen2Numpy:
                 # No older turns left. If an inherited summary is what pushes
                 # the latest message over the limit, drop it as a last resort.
                 if summary:
-                    without_summary = format_chat(cleaned, self.mode, summary="")
+                    without_summary = format_chat(cleaned, self.mode, system_prompt=system_prompt)
                     without_ids = self.tokenizer.encode(
                         without_summary, add_special_tokens=True
                     ).ids
@@ -628,9 +632,9 @@ class Qwen2Numpy:
                             })
                         break
                 raise ValueError(
-                    f"The latest message is {prompt_tokens} tokens; with a "
+                    f"The prompt is {prompt_tokens} tokens; with a "
                     f"{max_new_tokens}-token reply it exceeds the {max_context_tokens}-token "
-                    "chat context. Shorten the message, lower max_new_tokens, or start the "
+                    "chat context. Shorten the message or system prompt, lower max_new_tokens, or start the "
                     "server with a larger --chat-context-tokens value."
                 )
 
@@ -641,7 +645,7 @@ class Qwen2Numpy:
             while len(remaining) > 1:
                 older.extend(remaining[:2])
                 remaining = remaining[2:]
-                candidate_prompt = format_chat(remaining, self.mode, summary="")
+                candidate_prompt = format_chat(remaining, self.mode, system_prompt=system_prompt)
                 if count_tokens(candidate_prompt) <= target:
                     break
             new_summary = self._summarize_older_turns(older, summary, summary_budget)
@@ -650,7 +654,7 @@ class Qwen2Numpy:
             summary = new_summary
             cleaned = remaining
             compacted_total += len(older)
-            prompt_text = format_chat(cleaned, self.mode, summary=summary)
+            prompt_text = format_chat(cleaned, self.mode, summary=summary, system_prompt=system_prompt)
             input_ids = self.tokenizer.encode(prompt_text, add_special_tokens=True).ids
             prompt_tokens = len(input_ids)
             summary_tokens = self._count_text_tokens(summary)
@@ -678,7 +682,7 @@ class Qwen2Numpy:
 
     def chat_generate(self, messages, max_new_tokens=256, temperature=0.7, top_p=0.9,
                       max_context_tokens=8192, summary="", on_token=None,
-                      on_compact=None, on_start=None):
+                      on_compact=None, on_start=None, *, system_prompt=""):
         """Generate one Instruct chat reply, optionally streaming text deltas.
 
         messages is the alternating user/assistant history ending with the new
@@ -688,6 +692,7 @@ class Qwen2Numpy:
         key/value cache from the previous turn is reused for the longest
         matching token prefix, so follow-up messages normally process only the
         new turn.
+        system_prompt overrides the default instructions for the reply.
         on_token receives (text_delta, token_id) as each token is decoded.
         on_compact receives summary metadata when compaction happens.
         on_start receives prompt/context metadata right before reply decoding.
@@ -710,6 +715,7 @@ class Qwen2Numpy:
             max_context_tokens,
             max_new_tokens,
             on_compact,
+            system_prompt=system_prompt,
         )
         summary_tokens = self._count_text_tokens(summary)
 

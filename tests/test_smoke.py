@@ -79,9 +79,10 @@ class FakeModel:
 
     def chat_generate(self, messages, max_new_tokens=256, temperature=0.7, top_p=0.9,
                       max_context_tokens=8192, summary="", on_token=None,
-                      on_compact=None, on_start=None):
+                      on_compact=None, on_start=None, *, system_prompt=""):
         if self.mode != "instruct":
             raise ValueError("Chat mode is only supported with --mode instruct.")
+        self.last_chat_system_prompt = system_prompt
         compacted = 0
         kept = messages
         # Simulate compaction once the history has more than one complete turn.
@@ -194,6 +195,20 @@ class DownloadHelperTests(unittest.TestCase):
 
 
 class PromptFormattingTests(unittest.TestCase):
+    def test_chat_system_prompt_override_and_blank_default(self):
+        messages = [{"role": "user", "content": "Hi"}]
+        formatted = format_chat(
+            messages, "instruct", summary="Prior context.", system_prompt="  Reply in JSON.  ",
+        )
+        self.assertTrue(formatted.startswith(
+            "<|im_start|>system\nReply in JSON.\n\n"
+            "Summary of earlier conversation:\nPrior context.<|im_end|>\n"
+        ))
+        self.assertEqual(
+            format_chat(messages, "instruct", system_prompt=" \n "),
+            format_chat(messages, "instruct"),
+        )
+
     def test_base_prompt_is_unchanged(self):
         self.assertEqual(format_prompt("Hello", "base"), "Hello")
 
@@ -204,7 +219,13 @@ class PromptFormattingTests(unittest.TestCase):
         self.assertTrue(formatted.endswith("<|im_start|>assistant\n"))
 
     def test_instruct_assistant_prefix_goes_inside_assistant_turn(self):
-        formatted = format_prompt("Hello", "instruct", assistant_prefix="The")
+        formatted = format_prompt(
+            "Hello", "instruct", assistant_prefix="The", system_prompt="Reply in JSON.",
+        )
+        self.assertTrue(formatted.startswith(
+            "<|im_start|>system\nReply in JSON.<|im_end|>\n"
+            "<|im_start|>user\nHello<|im_end|>\n"
+        ))
         self.assertTrue(formatted.endswith("<|im_start|>assistant\nThe"))
 
     def test_base_rejects_assistant_prefix(self):
@@ -739,7 +760,7 @@ class ServerSmokeTests(unittest.TestCase):
         ).group(1)
         self.assertEqual(
             re.findall(r"<option[^>]*>(\d+)</option>", layers_select),
-            ["10", "15", "20"],
+            ["20", "50", "100"],
         )
 
         css_response = self.client.get("/static/styles.css")
@@ -964,6 +985,67 @@ class ServerSmokeTests(unittest.TestCase):
         reset_response = client.post("/chat/reset")
         self.assertEqual(reset_response.status_code, 200)
         self.assertEqual(reset_response.get_json(), {"status": "ok"})
+
+    def test_prompt_budget_counts_formatted_inputs_before_inference(self):
+        class CountingTokenizer:
+            def encode(self, text, add_special_tokens=True):
+                return SimpleNamespace(ids=range(len(text)))
+
+        model = InstructFakeModel()
+        model.tokenizer = CountingTokenizer()
+        prompt = "Hi"
+        system_prompt = "Reply in JSON."
+        prefix = "Start here."
+        chat_tokens = len(format_chat(
+            [{"role": "user", "content": prompt}], "instruct", system_prompt=system_prompt,
+        ))
+        generate_tokens = len(format_prompt(
+            prompt, "instruct", prefix, system_prompt=system_prompt,
+        ))
+        model.context_limit = generate_tokens + 64
+        client = create_app(model, generate_tokens + 10, chat_tokens + 64).test_client()
+
+        for target, expected_tokens, fields in (
+            ("chat", chat_tokens, {}),
+            ("generate", generate_tokens, {"assistant_prefix": prefix}),
+        ):
+            with self.subTest(target=target):
+                payload = {
+                    "target": target, "prompt": prompt, "system_prompt": system_prompt,
+                    "max_new_tokens": 64, **fields,
+                }
+                response = client.post("/prompt-budget", json=payload)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.get_json(), {
+                    "prompt_tokens": expected_tokens, "prompt_limit": expected_tokens,
+                })
+                for extra in ({"max_new_tokens": 65}, {"system_prompt": system_prompt + " More."}):
+                    response = client.post("/prompt-budget", json={**payload, **extra})
+                    self.assertEqual(response.status_code, 400)
+                    self.assertIn("Shorten", response.get_json()["error"])
+        self.assertFalse(hasattr(model, "last_chat_system_prompt"))
+
+    def test_chat_system_prompt_reaches_both_response_modes(self):
+        model = InstructFakeModel()
+        client = create_app(model, 4096).test_client()
+        page = client.get("/").get_data(as_text=True)
+        self.assertIn('id="chat-system-prompt"', page)
+        self.assertIn(model.profile.system_prompt, page)
+
+        payload = {"messages": [{"role": "user", "content": "Hi"}]}
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                prompt = f"Reply in JSON. Stream is {stream}."
+                response = client.post(
+                    "/chat", json={**payload, "system_prompt": prompt, "stream": stream},
+                    buffered=True,
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(model.last_chat_system_prompt, prompt)
+
+        bad = client.post("/chat", json={**payload, "system_prompt": ["Reply in JSON."]})
+        self.assertEqual(bad.status_code, 400)
+        self.assertIn("system_prompt", bad.get_json()["error"])
 
     def test_logit_lens_rejects_invalid_top_k(self):
         response = self.client.post("/logit-lens", json={"prompt": "test", "top_k": 11})

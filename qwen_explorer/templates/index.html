@@ -164,9 +164,14 @@
           <label for="layers-prompt">Prompt to continue</label>
           <textarea id="layers-prompt" required>The sun rises in the</textarea>
           <div class="prefix-wrap instruct-only" hidden>
+            <label for="layers-system-prompt">System prompt</label>
+            <textarea id="layers-system-prompt" class="chat-input" rows="3" aria-describedby="layers-system-prompt-hint">{{ default_system_prompt or '' }}</textarea>
+            <p id="layers-system-prompt-hint" class="field-hint">Put instructions for the model here. Leave blank to use the default Qwen prompt.</p>
+          </div>
+          <div class="prefix-wrap instruct-only" hidden>
             <label for="layers-prefix">Assistant prefix (optional)</label>
             <input id="layers-prefix" class="text-input" type="text" autocomplete="off" spellcheck="false" placeholder="For example: The">
-            <p class="field-hint">Placed inside the assistant turn before generation. Generated text continues after this prefix.</p>
+            <p class="field-hint">Use this to supply the first characters of the model's reply. Generation continues from that text.</p>
           </div>
           <div class="layer-picker">
             <div class="layer-picker-head">
@@ -182,9 +187,9 @@
           </div>
           <div class="controls layers-controls">
             <div>
-              <label for="layers-next-k">Max new tokens (10–20)</label>
+              <label for="layers-next-k">Max new tokens</label>
               <select id="layers-next-k">
-                <option selected>10</option><option>15</option><option>20</option>
+                <option selected>20</option><option>50</option><option>100</option>
               </select>
             </div>
             <button id="run-layers" class="primary-button" type="submit">Generate with selected layers</button>
@@ -270,6 +275,9 @@
         </div>
         <p id="chat-context-note" class="hint chat-context-note">Context budget: <strong>{{ chat_context_tokens }}</strong> tokens per turn (history + reply). When the conversation crosses it, older turns are compacted into a model-written summary and the recent turns are kept verbatim.</p>
         <form id="chat-form">
+          <label for="chat-system-prompt">System prompt</label>
+          <textarea id="chat-system-prompt" class="chat-input" rows="3" aria-describedby="chat-system-prompt-hint">{{ default_system_prompt or '' }}</textarea>
+          <p id="chat-system-prompt-hint" class="form-hint">The system prompt and your message must fit alongside the reserved reply tokens. Leave blank to use the default Qwen prompt.</p>
           <label for="chat-input">Message</label>
           <textarea id="chat-input" class="chat-input" required placeholder="Ask the Instruct model something..." rows="3"></textarea>
           <div class="controls chat-controls">

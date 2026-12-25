@@ -19,7 +19,7 @@ from flask import Flask, Response, jsonify, render_template, request
 from .architecture import architecture_info, architecture_weight_stats
 from .model import Qwen2Numpy
 from .paths import model_dir_for
-from .profiles import MODEL_PROFILES, format_prompt, validate_chat_messages
+from .profiles import MODEL_PROFILES, format_chat, format_prompt, validate_chat_messages
 
 
 DEFAULT_CHAT_CONTEXT_TOKENS = 8192
@@ -59,6 +59,22 @@ def create_app(model, max_input_tokens, chat_context_tokens=DEFAULT_CHAT_CONTEXT
                 '"assistant_prefix" is only supported when the server runs with --mode instruct.'
             )
         return assistant_prefix
+
+    def read_system_prompt(payload):
+        """Read the optional system prompt shared by Instruct generation and chat."""
+        system_prompt = payload.get("system_prompt", "")
+        if not isinstance(system_prompt, str):
+            raise ValueError('"system_prompt" must be a string.')
+        return system_prompt
+
+    def read_prompt(payload):
+        prompt = payload.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError('Provide a non-empty string field named "prompt".')
+        return prompt
+
+    def count_prompt_tokens(formatted):
+        return len(model.tokenizer.encode(formatted, add_special_tokens=True).ids)
 
     def read_layer_selection(payload):
         """Validate the optional list of 1-based transformer layers to run."""
@@ -108,6 +124,7 @@ def create_app(model, max_input_tokens, chat_context_tokens=DEFAULT_CHAT_CONTEXT
             mode=mode,
             mode_label=mode_label,
             chat_context_tokens=chat_context_tokens,
+            default_system_prompt=MODEL_PROFILES[mode].system_prompt,
             num_layers=int(getattr(model, "num_layers", 24)),
         )
 
@@ -151,25 +168,59 @@ def create_app(model, max_input_tokens, chat_context_tokens=DEFAULT_CHAT_CONTEXT
         except ValueError as error:
             return json_error(str(error))
 
+    @app.post("/prompt-budget")
+    def prompt_budget():
+        """Check the browser's minimum prompt without starting inference."""
+        try:
+            payload = json_body()
+            prompt = read_prompt(payload)
+            system_prompt = read_system_prompt(payload)
+            target = payload.get("target")
+            if target == "chat":
+                max_new_tokens, _, _ = read_sampling_options(payload, 256)
+                formatted = format_chat(
+                    [{"role": "user", "content": prompt}], mode, system_prompt=system_prompt,
+                )
+                prompt_limit = min(
+                    chat_context_tokens, getattr(model, "context_limit", chat_context_tokens),
+                ) - max_new_tokens
+                guidance = "Shorten the message or system prompt, or lower max reply tokens."
+            elif target == "generate":
+                max_new_tokens, _, _ = read_sampling_options(payload, 128)
+                formatted = format_prompt(
+                    prompt, mode, read_assistant_prefix(payload), system_prompt=system_prompt,
+                )
+                context_limit = getattr(model, "context_limit", max_input_tokens + max_new_tokens)
+                prompt_limit = min(max_input_tokens, context_limit - max_new_tokens)
+                guidance = "Shorten the prompt, system prompt, or assistant prefix."
+            else:
+                raise ValueError('"target" must be "chat" or "generate".')
+
+            prompt_tokens = count_prompt_tokens(formatted)
+            if prompt_tokens > prompt_limit:
+                raise ValueError(
+                    f"The prompt uses {prompt_tokens:,} tokens, but only "
+                    f"{max(0, prompt_limit):,} are available. {guidance}"
+                )
+            return jsonify({"prompt_tokens": prompt_tokens, "prompt_limit": prompt_limit})
+        except ValueError as error:
+            return json_error(str(error))
+
     @app.post("/generate")
     def generate():
         """Generate a continuation for a plain prompt or Instruct user message."""
         try:
             payload = json_body()
-            prompt = payload.get("prompt")
-            if not isinstance(prompt, str) or not prompt.strip():
-                raise ValueError('Provide a non-empty string field named "prompt".')
+            prompt = read_prompt(payload)
             max_new_tokens, temperature, top_p = read_sampling_options(payload, 128)
             assistant_prefix = read_assistant_prefix(payload)
+            system_prompt = read_system_prompt(payload)
             layers = read_layer_selection(payload)
 
             # Check prompt length in tokens before inference. Instruct mode also
             # counts chat-template and assistant-prefix tokens.
-            token_count = len(
-                model.tokenizer.encode(
-                    format_prompt(prompt, mode, assistant_prefix),
-                    add_special_tokens=True,
-                ).ids
+            token_count = count_prompt_tokens(
+                format_prompt(prompt, mode, assistant_prefix, system_prompt=system_prompt),
             )
             if token_count > max_input_tokens:
                 raise ValueError(
@@ -185,6 +236,7 @@ def create_app(model, max_input_tokens, chat_context_tokens=DEFAULT_CHAT_CONTEXT
                     top_p=top_p,
                     assistant_prefix=assistant_prefix,
                     layers=layers,
+                    system_prompt=system_prompt,
                 )
             print(
                 f"Request complete: {prompt_tokens} prompt tokens, "
@@ -258,7 +310,8 @@ def create_app(model, max_input_tokens, chat_context_tokens=DEFAULT_CHAT_CONTEXT
             print(f"Logit Lens request failed: {error}", flush=True)
             return json_error("Logit Lens failed; check the server terminal.", 500)
 
-    def stream_chat_response(messages, summary, max_new_tokens, temperature, top_p):
+    def stream_chat_response(messages, summary, max_new_tokens, temperature, top_p,
+                             system_prompt):
         """Run chat generation in a worker thread and stream NDJSON events."""
         events = queue.Queue()
 
@@ -275,6 +328,7 @@ def create_app(model, max_input_tokens, chat_context_tokens=DEFAULT_CHAT_CONTEXT
                         top_p=top_p,
                         max_context_tokens=chat_context_tokens,
                         summary=summary,
+                        system_prompt=system_prompt,
                         on_token=lambda delta, _token_id: emit({"type": "token", "text": delta}),
                         on_compact=lambda info: emit({"type": "compact", **info}),
                         on_start=lambda info: emit({"type": "start", **info}),
@@ -340,6 +394,7 @@ def create_app(model, max_input_tokens, chat_context_tokens=DEFAULT_CHAT_CONTEXT
             summary = payload.get("summary", "")
             if not isinstance(summary, str):
                 raise ValueError('"summary" must be a string.')
+            system_prompt = read_system_prompt(payload)
             max_new_tokens, temperature, top_p = read_sampling_options(payload, 256)
             stream = payload.get("stream", True)
             if not isinstance(stream, bool):
@@ -359,6 +414,7 @@ def create_app(model, max_input_tokens, chat_context_tokens=DEFAULT_CHAT_CONTEXT
                         top_p=top_p,
                         max_context_tokens=chat_context_tokens,
                         summary=summary,
+                        system_prompt=system_prompt,
                     )
                 result["max_context_tokens"] = chat_context_tokens
                 result["context_tokens"] = (
@@ -377,6 +433,7 @@ def create_app(model, max_input_tokens, chat_context_tokens=DEFAULT_CHAT_CONTEXT
                 max_new_tokens,
                 temperature,
                 top_p,
+                system_prompt,
             )
         except ValueError as error:
             return json_error(str(error))

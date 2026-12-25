@@ -26,6 +26,7 @@ const lensForm = document.querySelector('#lens-form');
     const layersPrompt = document.querySelector('#layers-prompt');
     const layersPrefix = document.querySelector('#layers-prefix');
     const layersNextK = document.querySelector('#layers-next-k');
+    const layersSystemPrompt = document.querySelector('#layers-system-prompt');
     const layersButton = document.querySelector('#run-layers');
     const layersStatus = document.querySelector('#layers-status');
     const layersResults = document.querySelector('#layers-results');
@@ -41,6 +42,7 @@ const lensForm = document.querySelector('#lens-form');
     const chatPanel = document.querySelector('#chat-panel');
     const chatForm = document.querySelector('#chat-form');
     const chatInput = document.querySelector('#chat-input');
+    const chatSystemPrompt = document.querySelector('#chat-system-prompt');
     const chatSend = document.querySelector('#chat-send');
     const chatClear = document.querySelector('#chat-clear');
     const chatMessagesEl = document.querySelector('#chat-messages');
@@ -334,6 +336,18 @@ const lensForm = document.querySelector('#lens-form');
       }
     });
 
+    async function checkPromptBudget(payload) {
+      const response = await fetch('/prompt-budget', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data.error || 'Could not check the prompt token budget.');
+      }
+    }
+
     const totalLayers = Number(document.body.dataset.numLayers) || 24;
     const selectedLayers = new Set();
     for (let layer = 1; layer <= totalLayers; layer += 1) {
@@ -403,16 +417,22 @@ const lensForm = document.querySelector('#lens-form');
       layersBusy = true;
       updateLayerSelectionUI();
       layersStatus.className = '';
-      layersStatus.textContent =
-        `Generating with ${chosenLayers.length} of ${totalLayers} layers…`;
+      layersStatus.textContent = 'Checking the prompt token budget…';
+      const prompt = {
+        prompt: layersPrompt.value,
+        assistant_prefix: isInstruct ? layersPrefix.value : '',
+        system_prompt: isInstruct ? layersSystemPrompt.value : '',
+        max_new_tokens: Number(layersNextK.value),
+      };
       try {
+        await checkPromptBudget({ ...prompt, target: 'generate' });
+        layersStatus.textContent =
+          `Generating with ${chosenLayers.length} of ${totalLayers} layers…`;
         const response = await fetch('/generate', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            prompt: layersPrompt.value,
-            assistant_prefix: isInstruct ? layersPrefix.value : '',
-            max_new_tokens: Number(layersNextK.value),
+            ...prompt,
             temperature: 0,
             layers: chosenLayers,
           }),
@@ -433,7 +453,9 @@ const lensForm = document.querySelector('#lens-form');
         pills.forEach(value => layersSummary.append(element('span', 'pill', value)));
 
         layersGeneratedText.textContent =
-          data.text || '(No visible text was generated.)';
+          data.text || (data.generated_tokens === 0
+            ? '(The model stopped before generating any tokens.)'
+            : '(No visible text was generated.)');
         const prefixNote = data.assistant_prefix
           ? `Assistant prefix: ${JSON.stringify(data.assistant_prefix)} · `
           : '';
@@ -534,6 +556,7 @@ const lensForm = document.querySelector('#lens-form');
       chatBusy = busy;
       chatSend.disabled = busy;
       chatInput.disabled = busy;
+      chatSystemPrompt.disabled = busy;
       chatClear.disabled = busy;
     }
 
@@ -562,24 +585,32 @@ const lensForm = document.querySelector('#lens-form');
       if (!text) return;
       setChatBusy(true);
       chatStatus.className = '';
-      chatStatus.textContent = 'Waiting for the model to process the new message…';
+      chatStatus.textContent = 'Checking the prompt token budget…';
+      const prompt = {
+        system_prompt: chatSystemPrompt.value,
+        max_new_tokens: Number(chatMaxTokens.value),
+      };
       const outgoing = [...chatHistory, { role: 'user', content: text }];
-      const userView = appendChatBubble('user', text);
-      const assistantView = appendChatBubble('assistant', '');
-      assistantView.bubble.classList.add('streaming');
-      chatInput.value = '';
+      let userView;
+      let assistantView;
       let fullText = '';
       let doneData = null;
       let currentBudget = chatContextBudget;
       const previousContextUsed = chatContextUsed;
       try {
+        await checkPromptBudget({ ...prompt, prompt: text, target: 'chat' });
+        chatStatus.textContent = 'Waiting for the model to process the new message…';
+        userView = appendChatBubble('user', text);
+        assistantView = appendChatBubble('assistant', '');
+        assistantView.bubble.classList.add('streaming');
+        chatInput.value = '';
         const response = await fetch('/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             messages: outgoing,
             summary: chatSummary,
-            max_new_tokens: Number(chatMaxTokens.value),
+            ...prompt,
             temperature: Number(chatTemperature.value),
             stream: true,
           }),
@@ -692,15 +723,17 @@ const lensForm = document.querySelector('#lens-form');
         chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
       } catch (error) {
         // Roll back the failed turn so visible history matches what is sent next time.
-        userView.bubble.remove();
-        assistantView.bubble.remove();
-        chatInput.value = text;
-        resetChatView();
+        if (userView) {
+          userView.bubble.remove();
+          assistantView?.bubble.remove();
+          chatInput.value = text;
+          resetChatView();
+          updateChatContextMeter(previousContextUsed, chatContextBudget);
+        }
         chatStatus.className = 'error';
         chatStatus.textContent = error.message;
-        updateChatContextMeter(previousContextUsed, chatContextBudget);
       } finally {
-        assistantView.bubble.classList.remove('streaming');
+        assistantView?.bubble.classList.remove('streaming');
         setChatBusy(false);
         chatInput.focus();
       }

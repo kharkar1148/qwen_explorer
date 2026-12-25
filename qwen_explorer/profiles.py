@@ -52,23 +52,29 @@ def get_profile(mode):
         raise ValueError(f"Unknown mode {mode!r}. Choose one of: {choices}.") from error
 
 
-def format_prompt(prompt, mode, assistant_prefix=""):
+def format_prompt(prompt, mode, assistant_prefix="", *, system_prompt=""):
     """Apply prompt formatting; Instruct can prefill the assistant's turn.
 
     assistant_prefix is placed after the Instruct assistant header, so the
     model's next-token prediction continues after that text. Base mode expects
-    plain continuation text and rejects an assistant prefix.
+    plain continuation text. Instruct uses its default system prompt when
+    system_prompt is blank.
     """
     if not isinstance(assistant_prefix, str):
         raise ValueError("assistant_prefix must be a string.")
+    if not isinstance(system_prompt, str):
+        raise ValueError("system_prompt must be a string.")
+    system_prompt = system_prompt.strip()
     profile = get_profile(mode)
     if profile.system_prompt is None:
         if assistant_prefix:
             raise ValueError("assistant_prefix is only supported in instruct mode.")
+        if system_prompt:
+            raise ValueError("system_prompt is only supported in instruct mode.")
         return prompt
     # This mirrors the simple text-only Qwen2.5 Instruct chat template.
     return (
-        f"<|im_start|>system\n{profile.system_prompt}<|im_end|>\n"
+        f"<|im_start|>system\n{system_prompt or profile.system_prompt}<|im_end|>\n"
         f"<|im_start|>user\n{prompt}<|im_end|>\n"
         f"<|im_start|>assistant\n{assistant_prefix}"
     )
@@ -103,19 +109,21 @@ def validate_chat_messages(messages):
     return cleaned
 
 
-def format_chat(messages, mode, summary=""):
+def format_chat(messages, mode, summary="", system_prompt=""):
     """Apply the multi-turn Qwen chat template for Instruct chat mode.
 
-    summary, when present, is compacted context from earlier turns and is
-    appended to the system message so it is carried forward in the prompt.
+    A blank system_prompt uses the model profile's default. A summary of
+    earlier turns is appended to the selected system prompt.
     """
     if not isinstance(summary, str):
         raise ValueError("summary must be a string.")
+    if not isinstance(system_prompt, str):
+        raise ValueError("system_prompt must be a string.")
     profile = get_profile(mode)
     if profile.system_prompt is None:
         raise ValueError("Chat mode is only supported with --mode instruct.")
     cleaned = validate_chat_messages(messages)
-    system_content = profile.system_prompt
+    system_content = system_prompt.strip() or profile.system_prompt
     summary = summary.strip()
     if summary:
         system_content += f"\n\nSummary of earlier conversation:\n{summary}"

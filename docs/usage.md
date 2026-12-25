@@ -64,9 +64,9 @@ In Instruct mode, prompt-based experiments can take an optional assistant prefix
 
 - **Next tokens:** greedily generate up to 5–20 tokens and inspect the continuation token by token.
 - **Layer tracing:** view top next-token guesses after the embedding stage and each transformer layer. Step through layers or play the trace; the heatmap compares candidate tokens across layers. This is a Logit Lens probe, not a literal view of the model's thoughts.
-- **Custom layers:** toggle transformer blocks to bypass their attention and MLP sublayers, then generate with the remaining layers. Skipping layers changes the model's predictions.
+- **Custom layers:** toggle transformer blocks to bypass their attention and MLP sublayers, then generate with the remaining layers. In Instruct mode, use **System prompt** for instructions and **Assistant prefix** for the opening text of the reply. Skipping layers changes the model's predictions.
 - **Architecture:** explore the operations, tensor shapes, and weight statistics in the model. The first request calculates and caches weight statistics; later requests are faster.
-- **Chat (Instruct only):** chat history is retained in the browser and sent to the local server. When it exceeds the context budget, older turns are summarized and compacted.
+- **Chat (Instruct only):** edit **System prompt** to set instructions for the next reply. The field starts with the default Qwen prompt, and leaving it blank restores that default. The browser sends the prompt with the chat history. When the request exceeds the context budget, older turns are summarized and compacted.
 
 The Architecture view covers token embeddings; each of the 24 transformer layers (RMSNorm, grouped-query attention, RoPE, residuals, and gated MLP); and the final norm and tied vocabulary projection. Its layer selector displays real tensor names, parameter counts, and weight statistics. The first statistics calculation takes about 1.3 seconds on an Apple M2.
 

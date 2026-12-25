@@ -148,6 +148,7 @@
       border: 1px solid #5d4a26; border-radius: 7px; font-size: 0.78rem; line-height: 1.45; }
     .chat-context-note { margin: 0 0 14px; }
     .chat-input { min-height: 84px; }
+    #chat-system-prompt-hint { margin: 6px 0 16px; }
     .chat-controls { grid-template-columns: 170px 190px 1fr auto; gap: 12px; margin-top: 14px; }
     .chat-controls label { width: auto; }
     .chat-controls select { width: 100%; }
